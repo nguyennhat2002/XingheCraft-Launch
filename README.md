@@ -38,6 +38,6 @@ git tag -a v0.13.1 -m "Xinghe Launcher 0.13.1"
 git push origin v0.13.1
 ```
 
-The tag starts `.github/workflows/release.yml`, which runs formatting, Clippy, tests, builds the MSI, signs and verifies it, uploads `SHA256SUMS.txt`, and publishes the GitHub Release.
+The tag starts `.github/workflows/release.yml`, which runs formatting, Clippy, tests, builds the MSI, uploads `SHA256SUMS.txt`, and publishes the GitHub Release.
 
-Signing requires the `WINDOWS_CERTIFICATE_BASE64` and `WINDOWS_CERTIFICATE_PASSWORD` repository secrets. See [app/RELEASE.md](app/RELEASE.md) for signing setup, update testing, and asset requirements.
+Signing is optional. Set repository variable `SIGN_RELEASES=true` and provide the `WINDOWS_CERTIFICATE_BASE64` / `WINDOWS_CERTIFICATE_PASSWORD` secrets to enable it. See [app/RELEASE.md](app/RELEASE.md) for signing setup, update testing, and asset requirements.

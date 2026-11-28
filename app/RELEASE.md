@@ -77,7 +77,7 @@ If `digest` is empty, the launcher will not offer that release.
 
 ## Code signing
 
-The release workflow requires the MSI to be signed with an Authenticode code-signing certificate. Add these repository secrets under **GitHub → Settings → Secrets and variables → Actions**:
+Signing is optional while no code-signing certificate is configured. Create a repository variable `SIGN_RELEASES` with value `true` to enable signing; when it is `true`, these secrets are required under **GitHub → Settings → Secrets and variables → Actions**:
 
 - `WINDOWS_CERTIFICATE_BASE64`
 - `WINDOWS_CERTIFICATE_PASSWORD`
@@ -90,7 +90,9 @@ Create the base64 value locally:
 ) | Set-Clipboard
 ```
 
-The workflow decodes the PFX into the runner temp directory, signs with `signtool`, verifies with `signtool verify /pa /all`, deletes the temporary PFX, and only then writes `SHA256SUMS.txt` and uploads the release. A release fails if the secrets are missing or verification fails.
+When enabled, the workflow decodes the PFX into the runner temp directory, signs with `signtool`, verifies with `signtool verify /pa /all`, deletes the temporary PFX, and only then writes `SHA256SUMS.txt` and uploads the release. A release fails if the variable is `true` but the secrets are missing or verification fails.
+
+When `SIGN_RELEASES` is unset or false, the release workflow publishes an unsigned MSI with a warning.
 
 Sign a local build:
 

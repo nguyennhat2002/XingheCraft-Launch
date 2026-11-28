@@ -76,6 +76,7 @@ jobs:
           "ASSET_NAME=$assetName" >> $env:GITHUB_ENV
 
       - name: Sign MSI
+        if: vars.SIGN_RELEASES == 'true'
         shell: pwsh
         env:
           WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
@@ -90,6 +91,11 @@ jobs:
           ./app/sign-msi.ps1 `
             -MsiPath (Join-Path dist $env:ASSET_NAME) `
             -Password $env:WINDOWS_CERTIFICATE_PASSWORD
+
+      - name: Signing disabled
+        if: vars.SIGN_RELEASES != 'true'
+        shell: pwsh
+        run: Write-Warning "SIGN_RELEASES is not true; publishing an unsigned MSI."
 
       - name: Write checksums
         shell: pwsh
