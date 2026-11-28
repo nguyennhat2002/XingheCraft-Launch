@@ -1,0 +1,44 @@
+# Local agent metadata and reverse-engineering scratch data
+/craft.json
+/feed.json
+/opencode.jsonc
+/usage.json
+/app/mechanics.json
+
+# Build and test output
+/target/
+/app/target/
+/app/.tmp*/
+
+# Reverse-engineering and runtime evidence
+/analysis.cany/
+/capture/
+/checks/
+/investigation.cany/
+/pinned/
+/reference/
+/app/analysis.cany/
+/app/checks/
+/app/evidence/
+/app/original-inspect.json
+/app/tools/
+/build-activity.log
+*.log
+
+# Local credentials and signing material
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+*.crt
+*.cer
+
+# Binary artifacts
+*.exe
+*.msi
+*.pdb
+*.obj
+*.rlib
+*.rmeta
