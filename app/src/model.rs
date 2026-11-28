@@ -6,6 +6,7 @@ use std::{
 };
 
 pub const LAUNCHER_ID: &str = "xinghe-launcher";
+pub const DEFAULT_SELF_UPDATE_REPO: &str = "nguyennhat2002/XingheCraft-Launch";
 
 #[derive(Clone, Copy, Debug)]
 pub struct CatalogApp {

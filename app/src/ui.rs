@@ -95,10 +95,13 @@ impl InitialState {
             });
         }
 
-        let (state, error) = match State::load(&real_data) {
+        let (mut state, error) = match State::load(&real_data) {
             Ok(state) => (state, None),
             Err(error) => (State::default(), Some(error)),
         };
+        if state.settings.self_update_repo.trim().is_empty() {
+            state.settings.self_update_repo = model::DEFAULT_SELF_UPDATE_REPO.into();
+        }
         let mut initial = Self {
             state,
             data: real_data,
@@ -2161,7 +2164,7 @@ impl Launcher {
                 Dialog::About=>{
                     Frame::new().inner_margin(Margin::same(24)).show(ui,|ui|{
                         ui.set_width(480.0_f32.min(ctx.screen_rect().width()-88.0));
-                        ui.heading("Xinghe Launcher 0.13.0");ui.add_space(14.0);
+                        ui.heading(format!("Xinghe Launcher {}", env!("CARGO_PKG_VERSION")));ui.add_space(14.0);
                         ui.label("An independently implemented Windows application catalog and package manager. Geometric artwork and interface branding created for Xinghe.");
                         ui.add_space(10.0);ui.label("The listed packages are supplied by their respective upstream developers. Package IDs and repository links identify the actual software.");
                         ui.add_space(10.0);ui.label("Built with Rust and egui. Typography: Inter, Archivo and Geist Mono (SIL Open Font License). See CREDITS.md for attribution.");
@@ -2197,7 +2200,10 @@ impl Launcher {
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new(self.t("Settings")).font(style::display(26.0)));
-                    ui.label(RichText::new("Xinghe Launcher 0.13.0").color(p.muted));
+                    ui.label(
+                        RichText::new(format!("Xinghe Launcher {}", env!("CARGO_PKG_VERSION")))
+                            .color(p.muted),
+                    );
                 });
             });
         });
@@ -4288,9 +4294,28 @@ mod tests {
         assert_eq!(initial.data, real.path());
         assert_eq!(initial.state.settings.theme, "dark");
         assert!(initial.state.settings.auto_install);
+        assert_eq!(
+            initial.state.settings.self_update_repo,
+            model::DEFAULT_SELF_UPDATE_REPO
+        );
 
         initial.state.settings.theme = "light".into();
         save_state(&initial.state, &initial.data, Capabilities::ordinary(true)).unwrap();
         assert_eq!(State::load(real.path()).unwrap().settings.theme, "light");
+    }
+
+    #[test]
+    fn ordinary_state_preserves_a_custom_update_repository() {
+        let real = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut persisted = State::default();
+        persisted.settings.self_update_repo = "owner/custom-launcher".into();
+        persisted.save(real.path()).unwrap();
+
+        let initial = InitialState::load(&Options::default(), real.path().to_path_buf()).unwrap();
+
+        assert_eq!(
+            initial.state.settings.self_update_repo,
+            "owner/custom-launcher"
+        );
     }
 }

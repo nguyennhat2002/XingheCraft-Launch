@@ -193,7 +193,7 @@ fn pause_package_rename_to_once(destination: &Path, release: std::sync::mpsc::Re
 fn build_client(https_only: bool) -> Result<Client, String> {
     Client::builder()
         .https_only(https_only)
-        .user_agent("Xinghe-Launcher/0.13.0")
+        .user_agent(concat!("Xinghe-Launcher/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::custom(crate::redirect_action))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(90))

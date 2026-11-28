@@ -9,6 +9,7 @@
 /target/
 /app/target/
 /app/.tmp*/
+/dist/
 
 # Reverse-engineering and runtime evidence
 /analysis.cany/

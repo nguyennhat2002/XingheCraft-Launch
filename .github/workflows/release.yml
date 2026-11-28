@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-msi:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust tools
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup component add rustfmt clippy
+          rustc --version
+          cargo --version
+
+      - name: Validate tag matches Cargo version
+        shell: pwsh
+        run: |
+          $manifest = Get-Content app\Cargo.toml -Raw
+          if ($manifest -notmatch '(?m)^version = "([^"]+)"') {
+            throw "Could not read package version from app\Cargo.toml"
+          }
+          $version = $Matches[1]
+          $tag = "${{ github.ref_name }}"
+          if ($tag -ne "v$version") {
+            throw "Tag $tag must match app version v$version"
+          }
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Check formatting
+        shell: pwsh
+        run: cargo fmt --all --manifest-path app\Cargo.toml -- --check
+
+      - name: Clippy
+        shell: pwsh
+        run: cargo clippy --locked --manifest-path app\Cargo.toml --all-targets --all-features -- -D warnings
+
+      - name: Test
+        shell: pwsh
+        run: cargo test --locked --manifest-path app\Cargo.toml
+
+      - name: Install cargo-wix
+        shell: pwsh
+        run: cargo install cargo-wix --version 0.3.9 --locked
+
+      - name: Build MSI
+        shell: pwsh
+        run: ./app/build-msi.ps1
+
+      - name: Prepare release assets
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem app\target\wix\*.msi |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $msi) {
+            throw "MSI output was not found"
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $assetName = "xinghe-launcher-windows-x64-$env:RELEASE_VERSION.msi"
+          $asset = Join-Path dist $assetName
+          Copy-Item $msi.FullName $asset
+          $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $assetName" | Set-Content -Encoding ascii dist\SHA256SUMS.txt
+          "ASSET_NAME=$assetName" >> $env:GITHUB_ENV
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $files = @(
+            (Join-Path dist $env:ASSET_NAME),
+            (Join-Path dist "SHA256SUMS.txt")
+          )
+          gh release view $tag --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag $files --verify-tag --title "Xinghe Launcher $tag" --generate-notes
+          } else {
+            gh release upload $tag $files --clobber
+            gh release edit $tag --draft=false
+          }
+          if ($env:RELEASE_VERSION.Contains("-")) {
+            gh release edit $tag --prerelease
+          }
