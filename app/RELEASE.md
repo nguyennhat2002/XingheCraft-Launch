@@ -75,6 +75,32 @@ Invoke-RestMethod `
 
 If `digest` is empty, the launcher will not offer that release.
 
-## Signing
+## Code signing
 
-The current workflow produces an unsigned MSI. For public distribution, sign the MSI before upload with an Authenticode code-signing certificate and update the workflow to verify the signature before publishing.
+The release workflow requires the MSI to be signed with an Authenticode code-signing certificate. Add these repository secrets under **GitHub → Settings → Secrets and variables → Actions**:
+
+- `WINDOWS_CERTIFICATE_BASE64`
+- `WINDOWS_CERTIFICATE_PASSWORD`
+
+Create the base64 value locally:
+
+```powershell
+[Convert]::ToBase64String(
+  [IO.File]::ReadAllBytes("C:\path\to\codesign.pfx")
+) | Set-Clipboard
+```
+
+The workflow decodes the PFX into the runner temp directory, signs with `signtool`, verifies with `signtool verify /pa /all`, deletes the temporary PFX, and only then writes `SHA256SUMS.txt` and uploads the release. A release fails if the secrets are missing or verification fails.
+
+Sign a local build:
+
+```powershell
+$env:WINDOWS_CERTIFICATE_PASSWORD = "your-pfx-password"
+powershell -ExecutionPolicy Bypass -File app\sign-msi.ps1 `
+  -MsiPath app\target\wix\xinghe-launcher-0.13.1-x86_64.msi `
+  -PfxPath C:\path\to\codesign.pfx
+```
+
+The default RFC 3161 timestamp server is `http://timestamp.digicert.com`. Change `-TimestampUrl` only if the certificate authority requires a different timestamp service.
+
+A CA-issued OV/EV code-signing certificate is required for public publisher trust and to improve SmartScreen behavior. A self-signed certificate only validates on machines that explicitly trust that certificate.
