@@ -199,6 +199,14 @@ pub fn paint_background(ctx: &Context) {
     );
 }
 
+pub fn footer_fill(palette: Palette, dark: bool) -> Color32 {
+    if dark {
+        palette.well.gamma_multiply(0.92)
+    } else {
+        palette.well
+    }
+}
+
 pub fn display(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("display".into()))
 }
@@ -841,6 +849,16 @@ mod tests {
     }
 
     #[test]
+    fn footer_fill_keeps_dark_translucent_and_light_opaque() {
+        let dark = footer_fill(Palette::dark(), true);
+        assert_eq!(dark, Palette::dark().well.gamma_multiply(0.92));
+
+        let light = footer_fill(Palette::light(), false);
+        assert_eq!(light, Palette::light().well);
+        assert_eq!(light.a(), 255);
+    }
+
+    #[test]
     fn galaxy_background_uv_covers_viewport_without_distortion() {
         let image = [1792.0, 1024.0];
         let exact = background_uv(vec2(1792.0, 1024.0), image);
@@ -855,6 +873,40 @@ mod tests {
         assert!((tall.height() - 1.0).abs() < 0.0001);
         assert!(tall.width() < 1.0);
         assert!((tall.center().x - 0.5).abs() < 0.0001);
+    }
+
+    #[test]
+    fn light_galaxy_nebula_is_warm_visible_and_keeps_a_light_center() {
+        let image = galaxy_background(false);
+        let total = image.pixels.len();
+        let warm = image
+            .pixels
+            .iter()
+            .filter(|pixel| {
+                pixel.r() > pixel.b().saturating_add(24) && pixel.r() > pixel.g().saturating_add(8)
+            })
+            .count();
+        let warm_ratio = warm as f32 / total as f32;
+        assert!(
+            warm_ratio >= 0.02,
+            "Light nebula is not visibly warm: {:.2}% warm pixels",
+            warm_ratio * 100.0
+        );
+
+        let [width, height] = image.size;
+        let mut center_luminance = 0.0;
+        let mut center_pixels = 0;
+        for y in height / 4..height * 3 / 4 {
+            for x in width / 4..width * 3 / 4 {
+                center_luminance += luminance(image.pixels[y * width + x]);
+                center_pixels += 1;
+            }
+        }
+        center_luminance /= center_pixels as f32;
+        assert!(
+            center_luminance >= 0.85,
+            "Light nebula center is too dark for UI text: {center_luminance:.3}"
+        );
     }
 
     #[test]
@@ -883,7 +935,7 @@ mod tests {
         ] {
             let image = galaxy_background(dark);
             let header = palette.well.gamma_multiply(0.90);
-            let footer = palette.well.gamma_multiply(0.92);
+            let footer = footer_fill(palette, dark);
             for pixel in image.pixels {
                 assert!(
                     contrast(palette.muted, composite(header, pixel)) >= 4.5,

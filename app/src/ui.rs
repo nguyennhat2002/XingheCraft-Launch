@@ -1039,7 +1039,7 @@ impl Launcher {
         let p = Palette::get(ctx);
         TopBottomPanel::bottom("footer")
             .exact_height(style::FOOTER)
-            .frame(Frame::new().fill(p.well.gamma_multiply(0.92)))
+            .frame(Frame::new().fill(style::footer_fill(p, ctx.style().visuals.dark_mode)))
             .show(ctx, |ui| {
                 let r = ui.max_rect();
                 ui.painter()

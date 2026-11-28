@@ -14,9 +14,9 @@ It creates a Start menu shortcut. A major upgrade replaces the previous launcher
 
 The launcher compares a GitHub release tag with the compiled package version.
 
-- Cargo version: `0.13.2`
-- Release tag: `v0.13.2`
-- MSI ProductVersion: `0.13.2`
+- Cargo version: `0.13.3`
+- Release tag: `v0.13.3`
+- MSI ProductVersion: `0.13.3`
 
 Keep these values aligned. The release workflow rejects a tag that does not match `app\Cargo.toml`.
 
@@ -32,20 +32,20 @@ Only distribute one MSI from a release. Do not upload symbol or debug MSI files.
 
 ## Test the update flow
 
-1. Build the current version, for example `0.13.1`.
+1. Build the current version, for example `0.13.2`.
 2. Install that MSI.
 3. Confirm the launcher uses `nguyennhat2002/XingheCraft-Launch` under **Settings → Xinghe Launcher updates**.
-4. Bump `app\Cargo.toml` to `0.13.2`, commit, and push.
+4. Bump `app\Cargo.toml` to `0.13.3`, commit, and push.
 5. Create and push the tag:
 
 ```powershell
-git tag -a v0.13.2 -m "Xinghe Launcher 0.13.2"
-git push origin v0.13.2
+git tag -a v0.13.3 -m "Xinghe Launcher 0.13.3"
+git push origin v0.13.3
 ```
 
 6. Wait for the Release workflow to publish the release and MSI.
-7. On the installed `0.13.1`, use **Check for updates**.
-8. Verify the launcher installs `0.13.2`, relaunches, and then reports that it is up to date.
+7. On the installed `0.13.2`, use **Check for updates**.
+8. Verify the launcher installs `0.13.3`, relaunches, and then reports that it is up to date.
 
 The stable track ignores releases marked as pre-release. Nightly builds require the GitHub release to be marked pre-release.
 
@@ -99,7 +99,7 @@ Sign a local build:
 ```powershell
 $env:WINDOWS_CERTIFICATE_PASSWORD = "your-pfx-password"
 powershell -ExecutionPolicy Bypass -File app\sign-msi.ps1 `
-  -MsiPath app\target\wix\xinghe-launcher-0.13.2-x86_64.msi `
+  -MsiPath app\target\wix\xinghe-launcher-0.13.3-x86_64.msi `
   -PfxPath C:\path\to\codesign.pfx
 ```
 
