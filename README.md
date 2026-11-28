@@ -34,8 +34,8 @@ The script downloads a pinned WiX Toolset 3.14.1 archive into `%LOCALAPPDATA%\Xi
 3. Push an annotated tag `vX.Y.Z`.
 
 ```powershell
-git tag -a v0.13.1 -m "Xinghe Launcher 0.13.1"
-git push origin v0.13.1
+git tag -a v0.13.2 -m "Xinghe Launcher 0.13.2"
+git push origin v0.13.2
 ```
 
 The tag starts `.github/workflows/release.yml`, which runs formatting, Clippy, tests, builds the MSI, uploads `SHA256SUMS.txt`, and publishes the GitHub Release.

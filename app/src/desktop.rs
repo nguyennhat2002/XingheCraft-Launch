@@ -140,22 +140,6 @@ impl Desktop {
     }
 }
 
-pub fn system_dark() -> bool {
-    #[cfg(windows)]
-    {
-        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
-        RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-            .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
-            .unwrap_or(1)
-            == 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
 pub fn set_start_at_login(enabled: bool, capabilities: Capabilities) -> Result<(), String> {
     capabilities.require_package_mutation()?;
     #[cfg(windows)]

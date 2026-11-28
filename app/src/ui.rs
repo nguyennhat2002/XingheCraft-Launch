@@ -943,7 +943,7 @@ impl Launcher {
         let p = Palette::get(ctx);
         TopBottomPanel::top("header")
             .exact_height(style::HEADER)
-            .frame(Frame::new().fill(p.bg))
+            .frame(Frame::new().fill(p.well.gamma_multiply(0.90)))
             .show(ctx, |ui| {
                 let r = ui.max_rect();
                 let w = r.width();
@@ -967,13 +967,9 @@ impl Launcher {
                 }
                 ui.painter()
                     .vline(r.left() + 175.0, r.y_range(), Stroke::new(1.0_f32, p.line));
-                style::glyph(
-                    ui.painter(),
-                    r.left_top() + vec2(28.0, 24.0),
-                    20.0,
-                    Glyph::Star,
-                    p.text,
-                );
+                let brand = r.left_top() + vec2(28.0, 24.0);
+                style::paint_orbit(ui.painter(), brand, 15.0, p);
+                style::glyph(ui.painter(), brand, 20.0, Glyph::Star, p.text);
                 ui.painter().text(
                     r.left_top() + vec2(47.0, 24.0),
                     Align2::LEFT_CENTER,
@@ -1043,7 +1039,7 @@ impl Launcher {
         let p = Palette::get(ctx);
         TopBottomPanel::bottom("footer")
             .exact_height(style::FOOTER)
-            .frame(Frame::new().fill(p.bg))
+            .frame(Frame::new().fill(p.well.gamma_multiply(0.92)))
             .show(ctx, |ui| {
                 let r = ui.max_rect();
                 ui.painter()
@@ -1130,14 +1126,14 @@ impl Launcher {
         }
         let p = Palette::get(ui.ctx());
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
-        ui.painter()
-            .rect_filled(rect, 0, p.blue.gamma_multiply(0.06));
+        ui.painter().rect_filled(rect, 14, p.surface);
         ui.painter().rect_stroke(
             rect,
-            0,
+            14,
             Stroke::new(1.0_f32, p.blue.gamma_multiply(0.5)),
             StrokeKind::Inside,
         );
+        style::paint_orbit(ui.painter(), rect.left_top() + vec2(48.0, 28.0), 25.0, p);
         let label = if restart_required {
             "RESTART"
         } else if has_update || busy {
@@ -1146,8 +1142,7 @@ impl Launcher {
             "XINGHE"
         };
         let badge = Rect::from_min_size(rect.left_top() + vec2(16.0, 17.0), vec2(64.0, 22.0));
-        ui.painter().rect_filled(badge, 0, p.blue);
-        style::paint_hud(ui, badge.min + vec2(8.0, 4.0), label, Color32::WHITE);
+        style::badge(ui, badge, label);
         let text = if matches!(
             phase,
             updater::Phase::Downloading
@@ -1355,9 +1350,20 @@ impl Launcher {
                             );
                         }
                     });
-                if ui.available_width() > 45.0 {
+                if ui.available_width() > 60.0 {
                     ui.add_space(8.0);
-                    ui.label(style::hud(self.t("Sort"), p.faint, false));
+                    Frame::new()
+                        .fill(p.well)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin {
+                            left: 8,
+                            right: 8,
+                            top: 4,
+                            bottom: 4,
+                        })
+                        .show(ui, |ui| {
+                            ui.label(style::hud(self.t("Sort"), p.faint, false));
+                        });
                 }
             });
         });
@@ -1504,9 +1510,8 @@ impl Launcher {
     fn card(&mut self, ui: &mut Ui, a: &CatalogApp, r: Rect) {
         let p = Palette::get(ui.ctx());
         let color = Color32::from_rgb(a.color[0], a.color[1], a.color[2]);
-        ui.painter().rect_filled(r, 0, p.bg);
-        ui.painter()
-            .rect_stroke(r, 0, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+        let hovered = ui.rect_contains_pointer(r);
+        style::paint_surface(ui.painter(), r, p, hovered);
         ui.painter()
             .hline(r.x_range(), r.top() + 40.0, Stroke::new(1.0_f32, p.line));
         let version = self.version_label(a.id);
@@ -1514,11 +1519,11 @@ impl Launcher {
             ui,
             r.min + vec2(20.0, 14.0),
             &version,
-            if ui.visuals().dark_mode {
-                color.gamma_multiply(1.25)
-            } else {
-                color.gamma_multiply(0.7)
-            },
+            style::readable_color(
+                color,
+                if hovered { p.surface_hi } else { p.surface },
+                p.text,
+            ),
         );
         let version_r = Rect::from_min_size(r.min + vec2(12.0, 0.0), vec2(140.0, 40.0));
         let vr = ui.interact(version_r, ui.id().with("version"), Sense::click());
@@ -1792,8 +1797,9 @@ impl Launcher {
         let name_w = (width * 0.34).max(230.0);
         let col = (width - name_w - 160.0) / 3.0;
         let (r, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
+        ui.painter().rect_filled(r, 12, p.surface_hi);
         ui.painter()
-            .rect_stroke(r, 0, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+            .rect_stroke(r, 12, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
         for (x, label, sort) in [
             (20.0, "Application", "name"),
             (name_w, "Installed", "status"),
@@ -1822,8 +1828,15 @@ impl Launcher {
         for a in apps {
             ui.push_id(a.id, |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(width, 76.0), Sense::hover());
+                let hovered = ui.rect_contains_pointer(r);
                 ui.painter()
-                    .rect_stroke(r, 0, Stroke::new(1.0_f32, p.line), StrokeKind::Inside);
+                    .rect_filled(r, 10, if hovered { p.surface_hi } else { p.surface });
+                ui.painter().rect_stroke(
+                    r,
+                    10,
+                    Stroke::new(1.0_f32, if hovered { p.strong } else { p.line }),
+                    StrokeKind::Inside,
+                );
                 let idx = model::catalog()
                     .iter()
                     .position(|x| x.id == a.id)
@@ -1962,10 +1975,15 @@ impl Launcher {
             .id_salt("detail-page")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                Frame::new()
-                    .stroke(Stroke::new(1.0_f32, p.line))
+                style::surface_frame(p)
                     .inner_margin(Margin::same(24))
                     .show(ui, |ui| {
+                        style::paint_orbit(
+                            ui.painter(),
+                            ui.max_rect().right_center() + vec2(-24.0, 0.0),
+                            88.0,
+                            p,
+                        );
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(80.0, 80.0), Sense::hover());
@@ -2131,8 +2149,9 @@ impl Launcher {
         };
         let p = Palette::get(ctx);
         let frame = Frame::new()
-            .fill(p.bg)
+            .fill(p.surface)
             .stroke(Stroke::new(1.0_f32, p.strong))
+            .corner_radius(CornerRadius::same(20))
             .inner_margin(Margin::ZERO)
             .shadow(Shadow {
                 offset: [0, 8],
@@ -2154,7 +2173,9 @@ impl Launcher {
                         if let Some(error) = &pending { ui.label(RichText::new(error).color(p.error)); }
                         ui.horizontal(|ui|{
                             if style::button(ui,self.t("Cancel"),110.0,false).clicked(){self.dialog=None;}
-                            ui.add_enabled(pending.is_none() && !busy,Button::new(style::hud(self.t("Remove"),p.on_inverted,true)).fill(p.inverted).min_size(vec2(130.0,style::CONTROL))).clicked().then(||{
+                            ui.add_enabled(pending.is_none() && !busy, |ui: &mut Ui| {
+                                style::button(ui, self.t("Remove"), 130.0, true)
+                            }).clicked().then(||{
                                 self.remove(&id);
                                 self.dialog=None;
                             });
@@ -2481,7 +2502,9 @@ impl Launcher {
                     }
                     for r in releases {
                         Frame::new()
+                            .fill(p.surface)
                             .stroke(Stroke::new(1.0_f32, p.line))
+                            .corner_radius(CornerRadius::same(14))
                             .inner_margin(Margin::same(14))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
@@ -2550,8 +2573,9 @@ impl Launcher {
             .order(Order::Tooltip)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(p.bg)
+                    .fill(p.surface)
                     .stroke(Stroke::new(1.0_f32, if error { p.error } else { p.accent }))
+                    .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_max_width((ctx.screen_rect().width() - 90.0).min(640.0));
@@ -2794,16 +2818,20 @@ impl eframe::App for Launcher {
         if self.dialog.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.page = None;
         }
+        style::paint_background(ctx);
         self.header(ctx);
         self.footer(ctx);
-        let p = Palette::get(ctx);
         CentralPanel::default()
-            .frame(Frame::new().fill(p.bg).inner_margin(Margin {
-                left: 20,
-                right: 20,
-                top: 18,
-                bottom: 0,
-            }))
+            .frame(
+                Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin {
+                        left: 20,
+                        right: 20,
+                        top: 18,
+                        bottom: 0,
+                    }),
+            )
             .show(ctx, |ui| {
                 if let Some(id) = self.page.clone() {
                     self.details(ui, &id);
