@@ -1,6 +1,10 @@
 use crate::Capabilities;
 use eframe::egui::{Context, ViewportCommand};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, Sender},
+};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
@@ -45,12 +49,458 @@ pub fn wait_for_instance<T>(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
+pub struct ActivationPolicy {
+    pub retry_delay: std::time::Duration,
+    pub timeout: std::time::Duration,
+}
+
+impl Default for ActivationPolicy {
+    fn default() -> Self {
+        Self {
+            retry_delay: std::time::Duration::from_millis(100),
+            timeout: std::time::Duration::from_secs(5),
+        }
+    }
+}
+
+fn activate_existing_with(
+    policy: ActivationPolicy,
+    message: u32,
+    mut find: impl FnMut() -> Option<isize>,
+    mut send: impl FnMut(isize, u32) -> bool,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<(), String> {
+    if policy.retry_delay.is_zero() {
+        return Err("Activation retry delay must be greater than zero.".into());
+    }
+    let started = now();
+    loop {
+        if let Some(window) = find()
+            && send(window, message)
+        {
+            return Ok(());
+        }
+        let elapsed = now().saturating_duration_since(started);
+        if elapsed >= policy.timeout {
+            return Err("Could not activate the existing Xinghe Launcher window.".into());
+        }
+        sleep(policy.retry_delay.min(policy.timeout - elapsed));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopEvent {
     Show,
     Check,
     Settings,
     Quit,
+}
+
+pub struct IpcEvents {
+    pub events: Receiver<DesktopEvent>,
+    pub quit_requested: Arc<AtomicBool>,
+    pub show_requested: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+struct IpcSender {
+    events: Sender<DesktopEvent>,
+    quit_requested: Arc<AtomicBool>,
+    show_requested: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+fn release_creation_resource<T>(resource: *mut T, released: &AtomicBool) {
+    if !resource.is_null() && !released.swap(true, Ordering::AcqRel) {
+        unsafe {
+            drop(Box::from_raw(resource));
+        }
+    }
+}
+
+#[cfg(windows)]
+const WM_APP_SHOW: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+#[cfg(windows)]
+const WM_APP_QUIT: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 2;
+
+#[cfg(windows)]
+fn ipc_class_name() -> Vec<u16> {
+    #[cfg(test)]
+    let name = format!("XingheLauncher.Ipc.Test.{}", std::process::id());
+    #[cfg(not(test))]
+    let name = "XingheLauncher.Ipc.013".to_owned();
+    name.encode_utf16().chain(Some(0)).collect()
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassW(class: *const windows_sys::Win32::UI::WindowsAndMessaging::WNDCLASSW) -> u16;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: windows_sys::Win32::Foundation::HWND,
+        menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
+        instance: windows_sys::Win32::Foundation::HINSTANCE,
+        param: *mut std::ffi::c_void,
+    ) -> windows_sys::Win32::Foundation::HWND;
+    fn DefWindowProcW(
+        window: windows_sys::Win32::Foundation::HWND,
+        message: u32,
+        wparam: windows_sys::Win32::Foundation::WPARAM,
+        lparam: windows_sys::Win32::Foundation::LPARAM,
+    ) -> windows_sys::Win32::Foundation::LRESULT;
+    fn TranslateMessage(message: *const windows_sys::Win32::UI::WindowsAndMessaging::MSG) -> i32;
+    fn DispatchMessageW(
+        message: *const windows_sys::Win32::UI::WindowsAndMessaging::MSG,
+    ) -> windows_sys::Win32::Foundation::LRESULT;
+    fn DestroyWindow(window: windows_sys::Win32::Foundation::HWND) -> i32;
+    fn PostQuitMessage(exit_code: i32);
+    fn GetWindowLongPtrW(window: windows_sys::Win32::Foundation::HWND, index: i32) -> isize;
+    fn SetWindowLongPtrW(
+        window: windows_sys::Win32::Foundation::HWND,
+        index: i32,
+        value: isize,
+    ) -> isize;
+    fn GetModuleHandleW(name: *const u16) -> windows_sys::Win32::Foundation::HMODULE;
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn ipc_window_proc(
+    window: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    _wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CREATESTRUCTW, GWLP_USERDATA, WM_CLOSE, WM_NCCREATE, WM_NCDESTROY,
+    };
+    unsafe {
+        match message {
+            WM_NCCREATE => {
+                let create = &*(lparam as *const CREATESTRUCTW);
+                SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
+                1
+            }
+            WM_APP_SHOW | WM_APP_QUIT => {
+                let sender = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut IpcSender;
+                if !sender.is_null() {
+                    if message == WM_APP_QUIT {
+                        (*sender).quit_requested.store(true, Ordering::Release);
+                        let _ = (*sender).events.send(DesktopEvent::Quit);
+                        request_main_window_close();
+                    } else {
+                        (*sender).show_requested.store(true, Ordering::Release);
+                        let _ = (*sender).events.send(DesktopEvent::Show);
+                        focus_main_window();
+                    }
+                }
+                1
+            }
+            WM_CLOSE => {
+                DestroyWindow(window);
+                PostQuitMessage(0);
+                0
+            }
+            WM_NCDESTROY => {
+                let sender = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut IpcSender;
+                SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+                if !sender.is_null() {
+                    let released = (*sender).released.clone();
+                    release_creation_resource(sender, &released);
+                }
+                0
+            }
+            _ => DefWindowProcW(window, message, _wparam, lparam),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn create_ipc_shutdown_event() -> Result<windows_sys::Win32::Foundation::HANDLE, String> {
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    if handle.is_null() {
+        Err(format!(
+            "Could not create IPC shutdown event: {}",
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(handle)
+    }
+}
+
+#[cfg(windows)]
+struct IpcShutdownEvent(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for IpcShutdownEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_ipc_ready(
+    ready_rx: Receiver<Result<(isize, u32), String>>,
+    shutdown: IpcShutdownEvent,
+) -> Result<(windows_sys::Win32::Foundation::HWND, u32, IpcShutdownEvent), String> {
+    let (window, thread_id) = ready_rx
+        .recv()
+        .map_err(|_| "IPC window thread stopped before it was ready.".to_string())??;
+    Ok((
+        window as windows_sys::Win32::Foundation::HWND,
+        thread_id,
+        shutdown,
+    ))
+}
+
+#[cfg(windows)]
+pub struct IpcWindow {
+    window: windows_sys::Win32::Foundation::HWND,
+    thread_id: u32,
+    shutdown: IpcShutdownEvent,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl IpcWindow {
+    pub fn new() -> Result<(Self, IpcEvents), String> {
+        let class_name = ipc_class_name();
+        let (sender, events) = mpsc::channel();
+        let quit_requested = Arc::new(AtomicBool::new(false));
+        let thread_quit_requested = Arc::clone(&quit_requested);
+        let show_requested = Arc::new(AtomicBool::new(false));
+        let thread_show_requested = Arc::clone(&show_requested);
+        let released = Arc::new(AtomicBool::new(false));
+        let thread_released = Arc::clone(&released);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let shutdown = IpcShutdownEvent(create_ipc_shutdown_event()?);
+        let thread_shutdown = shutdown.0 as usize;
+        let thread_class_name = class_name.clone();
+        let thread = std::thread::spawn(move || {
+            use std::ffi::c_void;
+            use windows_sys::Win32::{
+                Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0},
+                System::Threading::INFINITE,
+                UI::WindowsAndMessaging::{
+                    HWND_MESSAGE, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+                    QS_ALLINPUT, WM_QUIT, WNDCLASSW, WS_OVERLAPPED,
+                },
+            };
+            unsafe {
+                let instance = GetModuleHandleW(std::ptr::null());
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(ipc_window_proc),
+                    hInstance: instance,
+                    lpszClassName: thread_class_name.as_ptr(),
+                    ..Default::default()
+                };
+                if RegisterClassW(&class) == 0
+                    && std::io::Error::last_os_error().raw_os_error() != Some(1410)
+                {
+                    let _ = ready_tx.send(Err(format!(
+                        "Could not register IPC window class: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                    return;
+                }
+                let create_param = Box::into_raw(Box::new(IpcSender {
+                    events: sender,
+                    quit_requested: thread_quit_requested,
+                    show_requested: thread_show_requested,
+                    released: thread_released,
+                })) as *mut c_void;
+                let window = CreateWindowExW(
+                    0,
+                    thread_class_name.as_ptr(),
+                    thread_class_name.as_ptr(),
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    std::ptr::null_mut(),
+                    instance,
+                    create_param,
+                );
+                if window.is_null() {
+                    release_creation_resource(create_param as *mut IpcSender, &released);
+                    let _ = ready_tx.send(Err(format!(
+                        "Could not create IPC window: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                    return;
+                }
+                let _ = ready_tx.send(Ok((window as isize, GetCurrentThreadId())));
+                let shutdown = thread_shutdown as HANDLE;
+                let mut message = MSG::default();
+                'messages: loop {
+                    let wait = MsgWaitForMultipleObjects(1, &shutdown, 0, INFINITE, QS_ALLINPUT);
+                    match wait {
+                        WAIT_OBJECT_0 => break,
+                        value if value == WAIT_OBJECT_0 + 1 => {
+                            while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE)
+                                != 0
+                            {
+                                if message.message == WM_QUIT {
+                                    break 'messages;
+                                }
+                                TranslateMessage(&message);
+                                DispatchMessageW(&message);
+                            }
+                        }
+                        WAIT_FAILED => break,
+                        _ => break,
+                    }
+                }
+                DestroyWindow(window);
+            }
+        });
+        let (window, thread_id, shutdown) = wait_for_ipc_ready(ready_rx, shutdown)?;
+        Ok((
+            Self {
+                window,
+                thread_id,
+                shutdown,
+                thread: Some(thread),
+            },
+            IpcEvents {
+                events,
+                quit_requested,
+                show_requested,
+            },
+        ))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for IpcWindow {
+    fn drop(&mut self) {
+        use windows_sys::Win32::{
+            System::Threading::SetEvent,
+            UI::WindowsAndMessaging::{PostMessageW, PostThreadMessageW, WM_CLOSE, WM_QUIT},
+        };
+        unsafe {
+            if PostMessageW(self.window, WM_CLOSE, 0, 0) == 0 {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            }
+            let _ = SetEvent(self.shutdown.0);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn find_ipc_window() -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let class_name = ipc_class_name();
+    unsafe {
+        let window = FindWindowW(class_name.as_ptr(), std::ptr::null());
+        (!window.is_null()).then_some(window as isize)
+    }
+}
+
+#[cfg(windows)]
+fn post_ipc_message(window: isize, message: u32) -> bool {
+    use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::PostMessageW};
+    unsafe { PostMessageW(window as HWND, message, 0, 0) != 0 }
+}
+
+#[cfg(windows)]
+fn find_main_window() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM},
+        UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId},
+    };
+
+    struct Search {
+        process_id: u32,
+        title: Vec<u16>,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enumerate(window: HWND, lparam: LPARAM) -> i32 {
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        let mut process_id = 0;
+        unsafe {
+            GetWindowThreadProcessId(window, &mut process_id);
+            if process_id == search.process_id {
+                let mut title = [0_u16; 128];
+                let length = GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32);
+                if length > 0 && title[..length as usize] == search.title[..] {
+                    search.found = Some(window);
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+
+    let mut search = Search {
+        process_id: unsafe { GetCurrentProcessId() },
+        title: "Xinghe Launcher".encode_utf16().collect(),
+        found: None,
+    };
+    unsafe {
+        EnumWindows(Some(enumerate), (&mut search as *mut Search) as isize);
+    }
+    search.found
+}
+
+#[cfg(windows)]
+fn focus_main_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    if let Some(window) = find_main_window() {
+        unsafe {
+            ShowWindow(window, SW_RESTORE);
+            SetForegroundWindow(window);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn request_main_window_close() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, SW_SHOWNOACTIVATE, ShowWindow, WM_CLOSE,
+    };
+    if let Some(window) = find_main_window() {
+        unsafe {
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+            let _ = PostMessageW(window, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn activate_existing(message: u32) -> Result<(), String> {
+    activate_existing_with(
+        ActivationPolicy::default(),
+        message,
+        find_ipc_window,
+        post_ipc_message,
+        std::time::Instant::now,
+        std::thread::sleep,
+    )
 }
 
 pub struct Desktop {
@@ -78,7 +528,7 @@ pub fn icon_rgba() -> Vec<u8> {
 }
 
 impl Desktop {
-    pub fn new(ctx: &Context) -> Result<Self, String> {
+    pub fn new(ctx: &Context, ipc_events: Option<Receiver<DesktopEvent>>) -> Result<Self, String> {
         let menu = Menu::new();
         let show = MenuItem::with_id("show", "Open Xinghe Launcher", true, None);
         let check = MenuItem::with_id("check", "Check for updates", true, None);
@@ -100,6 +550,18 @@ impl Desktop {
             .build()
             .map_err(|e| e.to_string())?;
         let (tx, events) = mpsc::channel();
+        if let Some(ipc_events) = ipc_events {
+            let sender = tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                for event in ipc_events {
+                    if sender.send(event).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        }
         let t = tx.clone();
         let c = ctx.clone();
         MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
@@ -197,7 +659,19 @@ pub fn notify(title: &str, body: &str, capabilities: Capabilities) -> Result<(),
 }
 
 #[cfg(windows)]
-pub struct Instance(*mut std::ffi::c_void);
+pub struct Instance {
+    handle: *mut std::ffi::c_void,
+    ipc: Option<IpcWindow>,
+}
+
+#[cfg(windows)]
+fn mutex_name() -> Vec<u16> {
+    #[cfg(test)]
+    let name = format!("Local\\XingheLauncher.Test.{}", std::process::id());
+    #[cfg(not(test))]
+    let name = "Local\\XingheLauncher-Independent-013".to_owned();
+    name.encode_utf16().chain(Some(0)).collect()
+}
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -209,16 +683,19 @@ unsafe extern "system" {
     ) -> *mut std::ffi::c_void;
     fn SetLastError(error: u32);
     fn GetLastError() -> u32;
+    fn GetCurrentProcessId() -> u32;
+    fn GetCurrentThreadId() -> u32;
     fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
 }
 
 #[cfg(windows)]
 impl Instance {
-    fn try_acquire() -> Result<Option<Self>, String> {
-        let name: Vec<_> = "Local\\XingheLauncher-Independent-013"
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+    pub fn request_quit() -> Result<(), String> {
+        activate_existing(WM_APP_QUIT)
+    }
+
+    fn try_acquire() -> Result<Option<(Self, IpcEvents)>, String> {
+        let name = mutex_name();
         // The NUL-terminated name stays alive through the Win32 call; handle is owned here.
         unsafe {
             SetLastError(0);
@@ -234,34 +711,57 @@ impl Instance {
             }
             return Ok(None);
         }
-        Ok(Some(Self(handle)))
-    }
-
-    fn focus_existing() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
-        };
-        let title: Vec<_> = "Xinghe Launcher".encode_utf16().chain(Some(0)).collect();
-        unsafe {
-            let window = FindWindowW(std::ptr::null(), title.as_ptr());
-            if !window.is_null() {
-                ShowWindow(window, SW_RESTORE);
-                SetForegroundWindow(window);
+        let (ipc, ipc_events) = match IpcWindow::new() {
+            Ok(ipc) => ipc,
+            Err(error) => {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(error);
             }
-        }
+        };
+        Ok(Some((
+            Self {
+                handle,
+                ipc: Some(ipc),
+            },
+            ipc_events,
+        )))
     }
 
-    pub fn acquire() -> Result<Option<Self>, String> {
+    fn acquire_with_activation(
+        activate: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Option<(Self, IpcEvents)>, String> {
         match Self::try_acquire()? {
             Some(instance) => Ok(Some(instance)),
-            None => {
-                Self::focus_existing();
-                Ok(None)
-            }
+            None => match activate() {
+                Ok(()) => Ok(None),
+                Err(error) => match Self::try_acquire()? {
+                    Some(instance) => Ok(Some(instance)),
+                    None => Err(error),
+                },
+            },
         }
     }
 
-    pub fn acquire_after_update() -> Result<Self, String> {
+    fn acquire_with_policy(policy: ActivationPolicy) -> Result<Option<(Self, IpcEvents)>, String> {
+        Self::acquire_with_activation(|| {
+            activate_existing_with(
+                policy,
+                WM_APP_SHOW,
+                find_ipc_window,
+                post_ipc_message,
+                std::time::Instant::now,
+                std::thread::sleep,
+            )
+        })
+    }
+
+    pub fn acquire() -> Result<Option<(Self, IpcEvents)>, String> {
+        Self::acquire_with_policy(ActivationPolicy::default())
+    }
+
+    pub fn acquire_after_update() -> Result<(Self, IpcEvents), String> {
         wait_for_instance(
             MutexWaitPolicy::default(),
             Self::try_acquire,
@@ -274,8 +774,11 @@ impl Instance {
 #[cfg(windows)]
 impl Drop for Instance {
     fn drop(&mut self) {
+        if let Some(ipc) = self.ipc.take() {
+            drop(ipc);
+        }
         unsafe {
-            CloseHandle(self.0);
+            CloseHandle(self.handle);
         }
     }
 }
@@ -283,7 +786,10 @@ impl Drop for Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, time::Duration};
+    use std::{cell::Cell, sync::Mutex, time::Duration};
+
+    static IPC_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static WAKE_CLOSE_RECEIVED: AtomicBool = AtomicBool::new(false);
 
     fn policy(timeout_ms: u64) -> MutexWaitPolicy {
         MutexWaitPolicy {
@@ -436,6 +942,630 @@ mod tests {
             assert!(blue > 0, "{size}px icon lost the approved blue artwork");
             assert!(pearl > 0, "{size}px icon lost the white X and spacecraft");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ipc_creation_resource_is_released_once_after_window_cleanup() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropCounter(Arc<AtomicUsize>);
+
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let resource = Box::into_raw(Box::new(DropCounter(Arc::clone(&drops))));
+
+        release_creation_resource(resource, &released);
+        release_creation_resource(resource, &released);
+
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+    }
+
+    #[cfg(windows)]
+    fn duplicate_ipc_event(handle: windows_sys::Win32::Foundation::HANDLE) -> IpcShutdownEvent {
+        use windows_sys::Win32::{
+            Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle},
+            System::Threading::GetCurrentProcess,
+        };
+
+        let process = unsafe { GetCurrentProcess() };
+        let mut duplicate = std::ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                DuplicateHandle(
+                    process,
+                    handle,
+                    process,
+                    &mut duplicate,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            },
+            0
+        );
+        IpcShutdownEvent(duplicate)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ipc_readiness_disconnect_closes_the_shutdown_event() {
+        use windows_sys::Win32::Foundation::CompareObjectHandles;
+
+        let shutdown = IpcShutdownEvent(
+            create_ipc_shutdown_event().expect("shutdown event should be created"),
+        );
+        let handle = shutdown.0;
+        let duplicate = duplicate_ipc_event(handle);
+        assert_ne!(unsafe { CompareObjectHandles(handle, duplicate.0) }, 0);
+
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(isize, u32), String>>();
+        drop(ready_tx);
+        let error = match wait_for_ipc_ready(ready_rx, shutdown) {
+            Err(error) => error,
+            Ok(_) => panic!("a disconnected readiness channel must fail construction"),
+        };
+
+        assert!(error.contains("stopped before it was ready"));
+        let same_object = unsafe { CompareObjectHandles(handle, duplicate.0) };
+        drop(duplicate);
+        assert_eq!(
+            same_object, 0,
+            "failed IPC construction must close its shutdown event"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ipc_readiness_error_closes_the_shutdown_event() {
+        use windows_sys::Win32::Foundation::CompareObjectHandles;
+
+        let shutdown = IpcShutdownEvent(
+            create_ipc_shutdown_event().expect("shutdown event should be created"),
+        );
+        let handle = shutdown.0;
+        let duplicate = duplicate_ipc_event(handle);
+        assert_ne!(unsafe { CompareObjectHandles(handle, duplicate.0) }, 0);
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        ready_tx
+            .send(Err("injected readiness failure".to_owned()))
+            .unwrap();
+        let error = match wait_for_ipc_ready(ready_rx, shutdown) {
+            Err(error) => error,
+            Ok(_) => panic!("an IPC thread error must fail construction"),
+        };
+
+        assert_eq!(error, "injected readiness failure");
+        let same_object = unsafe { CompareObjectHandles(handle, duplicate.0) };
+        drop(duplicate);
+        assert_eq!(
+            same_object, 0,
+            "failed IPC construction must close its shutdown event"
+        );
+    }
+
+    #[test]
+    fn activation_retries_until_the_primary_window_exists() {
+        let clock = Cell::new(std::time::Instant::now());
+        let started = clock.get();
+        let mut lookups = 0;
+        let mut messages = Vec::new();
+        activate_existing_with(
+            ActivationPolicy {
+                retry_delay: Duration::from_millis(100),
+                timeout: Duration::from_secs(1),
+            },
+            0x8001,
+            || {
+                lookups += 1;
+                (lookups == 3).then_some(42)
+            },
+            |window, message| {
+                assert_eq!(window, 42);
+                messages.push(message);
+                true
+            },
+            || clock.get(),
+            |delay| clock.set(clock.get() + delay),
+        )
+        .unwrap();
+        assert_eq!(lookups, 3);
+        assert_eq!(messages, vec![0x8001]);
+        assert_eq!(
+            clock.get().duration_since(started),
+            Duration::from_millis(200)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn duplicate_launch_reports_activation_failure() {
+        let _guard = IPC_TEST_LOCK.lock().unwrap();
+        let name = mutex_name();
+        unsafe {
+            SetLastError(0);
+        }
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        assert!(!handle.is_null());
+        assert_ne!(unsafe { GetLastError() }, 183);
+
+        let result = Instance::acquire_with_policy(ActivationPolicy {
+            retry_delay: Duration::from_millis(20),
+            timeout: Duration::from_millis(100),
+        });
+
+        unsafe {
+            CloseHandle(handle);
+        }
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("an unreachable primary must not be reported as activated"),
+        };
+        assert!(error.contains("Could not activate"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn duplicate_acquires_the_mutex_if_the_primary_exits_during_activation() {
+        let _guard = IPC_TEST_LOCK.lock().unwrap();
+        let name = mutex_name();
+        unsafe {
+            SetLastError(0);
+        }
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        assert!(!handle.is_null());
+        assert_ne!(unsafe { GetLastError() }, 183);
+
+        let releasing_handle = handle as usize;
+        let mut activation_called = false;
+        let result = Instance::acquire_with_activation(|| {
+            activation_called = true;
+            assert_ne!(
+                unsafe { CloseHandle(releasing_handle as *mut std::ffi::c_void) },
+                0
+            );
+            Err("injected activation failure".to_owned())
+        });
+
+        assert!(
+            activation_called,
+            "the initial acquisition must observe the existing primary"
+        );
+        let Some((instance, _events)) =
+            result.expect("the duplicate must become the primary after the old process exits")
+        else {
+            panic!("the duplicate must acquire the released mutex");
+        };
+        drop(instance);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ipc_window_receives_show_and_quit_requests() {
+        let _guard = IPC_TEST_LOCK.lock().unwrap();
+        let (_ipc, ipc_events) = IpcWindow::new().expect("IPC window should start");
+        activate_existing_with(
+            ActivationPolicy {
+                retry_delay: Duration::from_millis(20),
+                timeout: Duration::from_secs(2),
+            },
+            WM_APP_SHOW,
+            find_ipc_window,
+            post_ipc_message,
+            std::time::Instant::now,
+            std::thread::sleep,
+        )
+        .unwrap();
+        assert!(matches!(
+            ipc_events.events.recv_timeout(Duration::from_secs(2)),
+            Ok(DesktopEvent::Show)
+        ));
+        activate_existing_with(
+            ActivationPolicy {
+                retry_delay: Duration::from_millis(20),
+                timeout: Duration::from_secs(2),
+            },
+            WM_APP_QUIT,
+            find_ipc_window,
+            post_ipc_message,
+            std::time::Instant::now,
+            std::thread::sleep,
+        )
+        .unwrap();
+        assert!(matches!(
+            ipc_events.events.recv_timeout(Duration::from_secs(2)),
+            Ok(DesktopEvent::Quit)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ipc_shutdown_does_not_wait_forever_when_the_window_is_gone() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowThreadProcessId, PostThreadMessageW, WM_QUIT,
+        };
+
+        let _guard = IPC_TEST_LOCK.lock().unwrap();
+        let (mut ipc, _ipc_events) = IpcWindow::new().expect("IPC window should start");
+        let mut process_id = 0;
+        let thread_id = unsafe { GetWindowThreadProcessId(ipc.window, &mut process_id) };
+        assert_ne!(thread_id, 0);
+        ipc.window = 1usize as windows_sys::Win32::Foundation::HWND;
+
+        struct SendIpcWindow {
+            _ipc: IpcWindow,
+        }
+        unsafe impl Send for SendIpcWindow {}
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let ipc = SendIpcWindow { _ipc: ipc };
+        let dropper = std::thread::spawn(move || {
+            drop(ipc);
+            let _ = done_tx.send(());
+        });
+        if done_rx.recv_timeout(Duration::from_secs(1)).is_err() {
+            unsafe {
+                PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+            }
+            dropper.join().unwrap();
+            panic!("IPC shutdown must not join a live thread after its window is destroyed");
+        }
+        dropper.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ipc_shutdown_uses_event_when_both_message_posts_fail() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowThreadProcessId, PostThreadMessageW, WM_QUIT,
+        };
+
+        let _guard = IPC_TEST_LOCK.lock().unwrap();
+        let (mut ipc, _ipc_events) = IpcWindow::new().expect("IPC window should start");
+        let mut process_id = 0;
+        let thread_id = unsafe { GetWindowThreadProcessId(ipc.window, &mut process_id) };
+        assert_ne!(thread_id, 0);
+        ipc.window = 1usize as windows_sys::Win32::Foundation::HWND;
+        ipc.thread_id = u32::MAX;
+
+        struct SendIpcWindow {
+            _ipc: IpcWindow,
+        }
+        unsafe impl Send for SendIpcWindow {}
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let ipc = SendIpcWindow { _ipc: ipc };
+        let dropper = std::thread::spawn(move || {
+            drop(ipc);
+            let _ = done_tx.send(());
+        });
+
+        if done_rx.recv_timeout(Duration::from_secs(1)).is_err() {
+            unsafe {
+                PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+            }
+            dropper.join().unwrap();
+            panic!("IPC shutdown must not depend on posting to a stale window or thread");
+        }
+        dropper.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn instance_keeps_the_mutex_until_the_ipc_thread_stops() {
+        use windows_sys::Win32::{
+            Foundation::HWND,
+            System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, GetMessageW, HWND_MESSAGE, MSG, PM_NOREMOVE, PeekMessageW,
+                TranslateMessage, WM_CLOSE, WS_OVERLAPPED,
+            },
+        };
+
+        struct SendInstance(Instance);
+        unsafe impl Send for SendInstance {}
+        impl SendInstance {
+            fn shutdown(self) {
+                drop(self.0);
+            }
+        }
+
+        let _guard = IPC_TEST_LOCK.lock().unwrap();
+        let name = mutex_name();
+        unsafe {
+            SetLastError(0);
+        }
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        assert!(!handle.is_null());
+        assert_ne!(unsafe { GetLastError() }, 183);
+
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (close_tx, close_rx) = mpsc::channel();
+        let (finish_gate_tx, finish_gate_rx) = mpsc::channel();
+        let ipc_thread = std::thread::spawn(move || {
+            let class_name = "STATIC".encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+            let window = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    std::ptr::null_mut(),
+                    GetModuleHandleW(std::ptr::null()),
+                    std::ptr::null_mut(),
+                )
+            };
+            if window.is_null() {
+                let _ = ready_tx.send(Err(std::io::Error::last_os_error().to_string()));
+                return;
+            }
+            if ready_tx
+                .send(Ok((window as isize, unsafe { GetCurrentThreadId() })))
+                .is_err()
+                || gate_rx.recv().is_err()
+            {
+                unsafe {
+                    DestroyWindow(window);
+                }
+                return;
+            }
+
+            let mut message = MSG::default();
+            loop {
+                if unsafe { PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) }
+                    == 0
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                if message.message == WM_CLOSE {
+                    let _ = close_tx.send(());
+                    let _ = finish_gate_rx.recv();
+                }
+                if unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } <= 0 {
+                    break;
+                }
+                unsafe {
+                    TranslateMessage(&message);
+                }
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::DispatchMessageW(&message);
+                }
+                if message.message == WM_CLOSE {
+                    break;
+                }
+            }
+            unsafe {
+                DestroyWindow(window);
+            }
+        });
+        let (window, thread_id) = match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(window)) => window,
+            Ok(Err(error)) => {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                panic!("Could not create the teardown-test window: {error}");
+            }
+            Err(_) => {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                panic!("The teardown-test window thread did not become ready");
+            }
+        };
+        let instance = SendInstance(Instance {
+            handle,
+            ipc: Some(IpcWindow {
+                window: window as HWND,
+                thread_id,
+                shutdown: IpcShutdownEvent(
+                    create_ipc_shutdown_event().expect("shutdown event should be created"),
+                ),
+                thread: Some(ipc_thread),
+            }),
+        });
+        let dropper = std::thread::spawn(move || instance.shutdown());
+        let _ = gate_tx.send(());
+
+        if close_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+            let _ = finish_gate_tx.send(());
+            dropper.join().unwrap();
+            panic!("Instance teardown did not start IPC shutdown");
+        }
+        let open_during_shutdown =
+            unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+        let _ = finish_gate_tx.send(());
+        dropper.join().unwrap();
+        if !open_during_shutdown.is_null() {
+            unsafe {
+                CloseHandle(open_during_shutdown);
+            }
+        }
+        let open_after_shutdown =
+            unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+
+        assert!(
+            !open_during_shutdown.is_null(),
+            "the mutex must remain available while the IPC thread is stopping"
+        );
+        assert!(
+            open_after_shutdown.is_null(),
+            "the mutex must be released after the IPC thread has stopped"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn acquired_instance_exposes_ipc_show_requests() {
+        let _guard = IPC_TEST_LOCK.lock().unwrap();
+        let Some((instance, ipc_events)) = Instance::try_acquire().unwrap() else {
+            panic!("the test mutex should be free");
+        };
+        activate_existing(WM_APP_SHOW).unwrap();
+        assert!(matches!(
+            ipc_events.events.recv_timeout(Duration::from_secs(2)),
+            Ok(DesktopEvent::Show)
+        ));
+        drop(instance);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quit_request_reaches_the_running_ipc_window() {
+        let _guard = IPC_TEST_LOCK.lock().unwrap();
+        let (_ipc, ipc_events) = IpcWindow::new().expect("IPC window should start");
+        Instance::request_quit().unwrap();
+        assert!(matches!(
+            ipc_events.events.recv_timeout(Duration::from_secs(2)),
+            Ok(DesktopEvent::Quit)
+        ));
+        assert!(
+            ipc_events
+                .quit_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn show_request_stays_latched_across_startup_background_hide() {
+        let _guard = IPC_TEST_LOCK.lock().unwrap();
+        let (_ipc, ipc_events) = IpcWindow::new().expect("IPC window should start");
+        activate_existing(WM_APP_SHOW).unwrap();
+        assert!(matches!(
+            ipc_events.events.recv_timeout(Duration::from_secs(2)),
+            Ok(DesktopEvent::Show)
+        ));
+        assert!(
+            ipc_events
+                .show_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        activate_existing(WM_APP_QUIT).unwrap();
+        assert!(matches!(
+            ipc_events.events.recv_timeout(Duration::from_secs(2)),
+            Ok(DesktopEvent::Quit)
+        ));
+        assert!(
+            ipc_events
+                .show_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quit_wake_shows_the_hidden_main_window_before_posting_close() {
+        use windows_sys::Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DispatchMessageW, IsWindowVisible, MSG, PM_REMOVE,
+                PeekMessageW, RegisterClassW, TranslateMessage, WM_CLOSE, WNDCLASSW, WS_OVERLAPPED,
+            },
+        };
+
+        struct TestWindow(HWND);
+
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        unsafe extern "system" fn window_proc(
+            window: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_CLOSE {
+                WAKE_CLOSE_RECEIVED.store(true, Ordering::Relaxed);
+                0
+            } else {
+                unsafe { DefWindowProcW(window, message, wparam, lparam) }
+            }
+        }
+
+        let _ipc_lock = IPC_TEST_LOCK.lock().unwrap();
+        WAKE_CLOSE_RECEIVED.store(false, Ordering::Relaxed);
+        let class_name = format!("XingheLauncher.WakeTest.{}", std::process::id())
+            .encode_utf16()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let title = "Xinghe Launcher"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr(),
+            ..Default::default()
+        };
+        assert_ne!(
+            unsafe { RegisterClassW(&class) },
+            0,
+            "wake test window class should register"
+        );
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!window.is_null(), "wake test window should be created");
+        let _window = TestWindow(window);
+        assert_eq!(unsafe { IsWindowVisible(window) }, 0);
+
+        request_main_window_close();
+
+        assert_ne!(
+            unsafe { IsWindowVisible(window) },
+            0,
+            "a hidden winit window must be shown to wake its event loop"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut message = MSG::default();
+        while !WAKE_CLOSE_RECEIVED.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            unsafe {
+                while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            WAKE_CLOSE_RECEIVED.load(Ordering::Relaxed),
+            "the wake sequence must still post WM_CLOSE"
+        );
     }
 
     #[test]

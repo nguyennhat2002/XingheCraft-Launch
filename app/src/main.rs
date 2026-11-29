@@ -22,6 +22,7 @@ pub struct Options {
     pub background: bool,
     pub smoke: bool,
     pub after_update: bool,
+    pub quit: bool,
 }
 
 impl Options {
@@ -82,9 +83,10 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Options, String>
             "--background" => o.background = true,
             "--smoke" => o.smoke = true,
             "--after-update" => o.after_update = true,
+            "--quit" => o.quit = true,
             "--help" | "-h" => {
                 println!(
-                    "Xinghe Launcher\n  --screenshot <file.png>  Render 120 frames, capture and exit\n  --view grid|table|settings|<app-id>\n  --theme light|dark|system  --language <code>\n  --width <points> --height <points>\n  --offline  --background  --smoke (bounded UI interaction check)\n  --after-update (internal relaunch; waits for the previous instance)\nScreenshot and smoke modes use isolated, read-only diagnostic state.\nSet XINGHE_DATA_DIR to isolate saved state in ordinary mode."
+                    "Xinghe Launcher\n  --screenshot <file.png>  Render 120 frames, capture and exit\n  --view grid|table|settings|<app-id>\n  --theme light|dark|system  --language <code>\n  --width <points> --height <points>\n  --offline  --background  --smoke (bounded UI interaction check)\n  --after-update (internal relaunch; waits for the previous instance)\n  --quit (ask the running launcher to save and exit)\nScreenshot and smoke modes use isolated, read-only diagnostic state.\nSet XINGHE_DATA_DIR to isolate saved state in ordinary mode."
                 );
                 std::process::exit(0);
             }
@@ -109,9 +111,22 @@ fn main() -> eframe::Result<()> {
         }
     };
     #[cfg(windows)]
-    let _instance = if options.after_update && !options.diagnostic() {
+    if options.quit {
+        if let Err(error) = desktop::Instance::request_quit() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    if options.quit {
+        eprintln!("Graceful shutdown is available on Windows.");
+        std::process::exit(1);
+    }
+    #[cfg(windows)]
+    let (_instance, desktop_events) = if options.after_update && !options.diagnostic() {
         match desktop::Instance::acquire_after_update() {
-            Ok(instance) => Some(instance),
+            Ok((instance, events)) => (Some(instance), Some(events)),
             Err(error) => {
                 return Err(eframe::Error::AppCreation(Box::new(std::io::Error::other(
                     error,
@@ -120,16 +135,19 @@ fn main() -> eframe::Result<()> {
         }
     } else if options.screenshot.is_none() && !options.smoke {
         match desktop::Instance::acquire() {
-            Ok(Some(i)) => Some(i),
+            Ok(Some((instance, events))) => (Some(instance), Some(events)),
             Ok(None) => return Ok(()),
-            Err(e) => {
-                eprintln!("{e}");
-                None
+            Err(error) => {
+                return Err(eframe::Error::AppCreation(Box::new(std::io::Error::other(
+                    error,
+                ))));
             }
         }
     } else {
-        None
+        (None, None)
     };
+    #[cfg(not(windows))]
+    let desktop_events = None;
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Xinghe Launcher")
@@ -153,7 +171,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Xinghe Launcher",
         native,
-        Box::new(move |cc| Ok(Box::new(ui::Launcher::new(cc, options)?))),
+        Box::new(move |cc| Ok(Box::new(ui::Launcher::new(cc, options, desktop_events)?))),
     )
 }
 
@@ -165,6 +183,13 @@ mod tests {
     fn parses_internal_after_update_mode() {
         let options = parse_from(["--after-update".to_string()]).unwrap();
         assert!(options.after_update);
+    }
+
+    #[test]
+    fn parses_quit_mode_without_starting_the_ui() {
+        let options = parse_from(["--quit".to_string()]).unwrap();
+        assert!(options.quit);
+        assert!(!options.diagnostic());
     }
 
     fn args(values: &[&str]) -> Vec<String> {

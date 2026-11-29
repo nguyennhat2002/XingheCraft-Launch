@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::Ordering,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     time::{Duration, Instant, SystemTime},
@@ -250,6 +250,8 @@ pub struct Launcher {
     tx: Sender<Event>,
     rx: Receiver<Event>,
     desktop: Option<Desktop>,
+    quit_requested: Arc<AtomicBool>,
+    show_requested: Arc<AtomicBool>,
     options: Options,
     frame: u64,
     screenshot_requested: bool,
@@ -293,7 +295,23 @@ fn startup_checks_enabled(capabilities: Capabilities, automatic_checks: bool) ->
 }
 
 impl Launcher {
-    pub fn new(cc: &eframe::CreationContext<'_>, options: Options) -> Result<Self, String> {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        options: Options,
+        desktop_events: Option<desktop::IpcEvents>,
+    ) -> Result<Self, String> {
+        let (desktop_events, quit_requested, show_requested) = match desktop_events {
+            Some(ipc_events) => (
+                Some(ipc_events.events),
+                ipc_events.quit_requested,
+                ipc_events.show_requested,
+            ),
+            None => (
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            ),
+        };
         let capabilities = options.capabilities();
         let real_data = model::data_dir();
         let initial = InitialState::load(&options, real_data.clone())?;
@@ -320,6 +338,8 @@ impl Launcher {
             tx,
             rx,
             desktop: None,
+            quit_requested,
+            show_requested,
             options,
             frame: 0,
             screenshot_requested: false,
@@ -369,7 +389,7 @@ impl Launcher {
         a.last_theme = a.state.settings.theme.clone();
         a.language = i18n::effective(&a.state.settings.language);
         if !a.options.diagnostic() {
-            match Desktop::new(&cc.egui_ctx) {
+            match Desktop::new(&cc.egui_ctx, desktop_events) {
                 Ok(d) => a.desktop = Some(d),
                 Err(e) => a.message(format!("Tray unavailable: {e}"), true),
             }
@@ -904,12 +924,7 @@ impl Launcher {
             .map(|d| d.events.try_iter().collect())
             .unwrap_or_default();
         for e in events {
-            match e {
-                DesktopEvent::Show => {}
-                DesktopEvent::Check => self.check(),
-                DesktopEvent::Settings => self.dialog = Some(Dialog::Settings),
-                DesktopEvent::Quit => self.quit(ctx),
-            }
+            self.handle_desktop_event(ctx, e);
         }
         if !self.capabilities.is_diagnostic() {
             for event in self.self_update.tick() {
@@ -930,7 +945,57 @@ impl Launcher {
         }
         self.retry_discovery_if_ready();
     }
+
+    fn handle_desktop_event(&mut self, ctx: &Context, event: DesktopEvent) {
+        match event {
+            DesktopEvent::Show => {
+                self.options.background = false;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+            DesktopEvent::Check => self.check(),
+            DesktopEvent::Settings => self.dialog = Some(Dialog::Settings),
+            DesktopEvent::Quit => self.quit(ctx),
+        }
+    }
+
+    fn apply_background_mode(&mut self, ctx: &Context, desktop_available: bool) {
+        if self.options.background && desktop_available {
+            if !self.show_requested.load(Ordering::Acquire) {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
+            self.options.background = false;
+        }
+    }
+
+    fn handle_close_request(&mut self, ctx: &Context, desktop_available: bool) {
+        if !ctx.input(|i| i.viewport().close_requested())
+            || self.exit
+            || self.options.screenshot.is_some()
+        {
+            return;
+        }
+        if self.state.settings.close_to_tray
+            && desktop_available
+            && !self.quit_requested.load(Ordering::Acquire)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            if self.state.settings.dismissed_notices.contains("tray-hint") {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            } else {
+                self.dialog = Some(Dialog::TrayHint);
+            }
+            self.save_now();
+        } else {
+            self.quit(ctx);
+        }
+    }
+
     fn quit(&mut self, ctx: &Context) {
+        if self.exit {
+            return;
+        }
         for j in self.jobs.values() {
             j.control.cancelled.store(true, Ordering::Relaxed);
         }
@@ -2793,6 +2858,9 @@ fn discovery_recovery_message(recovery: &[backend::RecoveryNotice]) -> Option<(S
 
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if !self.exit && self.quit_requested.load(Ordering::Acquire) {
+            self.quit(ctx);
+        }
         self.events(ctx);
         let before = serde_json::to_vec(&self.state.settings).unwrap_or_default();
         if self.last_theme != self.state.settings.theme
@@ -2803,26 +2871,9 @@ impl eframe::App for Launcher {
             self.system_theme_check = Instant::now();
         }
         self.language = i18n::effective(&self.state.settings.language);
-        if self.options.background && self.desktop.is_some() {
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            self.options.background = false;
-        }
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.exit
-            && self.options.screenshot.is_none()
-        {
-            if self.state.settings.close_to_tray && self.desktop.is_some() {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                if self.state.settings.dismissed_notices.contains("tray-hint") {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                } else {
-                    self.dialog = Some(Dialog::TrayHint);
-                }
-                self.save_now();
-            } else {
-                self.quit(ctx);
-            }
-        }
+        let desktop_available = self.desktop.is_some();
+        self.apply_background_mode(ctx, desktop_available);
+        self.handle_close_request(ctx, desktop_available);
         if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F)) {
             ctx.memory_mut(|m| m.request_focus(self.search_id));
             self.page = None;
@@ -3098,6 +3149,8 @@ mod tests {
             tx,
             rx,
             desktop: None,
+            quit_requested: Arc::new(AtomicBool::new(false)),
+            show_requested: Arc::new(AtomicBool::new(false)),
             options: Options::default(),
             frame: 0,
             screenshot_requested: false,
@@ -3133,6 +3186,163 @@ mod tests {
             #[cfg(test)]
             discovery_spawn: None,
         }
+    }
+
+    fn close_request_input() -> RawInput {
+        let mut input = header_input(Vec::new());
+        input.viewports.insert(
+            ViewportId::ROOT,
+            ViewportInfo {
+                events: vec![ViewportEvent::Close],
+                ..ViewportInfo::default()
+            },
+        );
+        input
+    }
+
+    #[test]
+    fn viewport_lifecycle_background_start_hides_only_without_an_early_show_request() {
+        for show_requested in [false, true] {
+            let (mut launcher, ctx, _temp) = header_fixture("dark");
+            launcher.options.background = true;
+            launcher
+                .show_requested
+                .store(show_requested, Ordering::Release);
+
+            let output = ctx.run(header_input(Vec::new()), |ctx| {
+                launcher.apply_background_mode(ctx, true);
+            });
+            let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+            assert_eq!(
+                commands
+                    .iter()
+                    .any(|command| matches!(command, ViewportCommand::Visible(false))),
+                !show_requested
+            );
+            assert!(!launcher.options.background);
+        }
+    }
+
+    #[test]
+    fn viewport_lifecycle_show_restores_and_focuses_a_background_viewport() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.options.background = true;
+        launcher.show_requested.store(true, Ordering::Release);
+
+        let output = ctx.run(header_input(Vec::new()), |ctx| {
+            launcher.handle_desktop_event(ctx, DesktopEvent::Show);
+            launcher.apply_background_mode(ctx, true);
+        });
+        let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Visible(true)))
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Minimized(false)))
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Focus))
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Visible(false)))
+        );
+    }
+
+    #[test]
+    fn viewport_lifecycle_ipc_quit_bypasses_close_to_tray() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.close_to_tray = true;
+        launcher
+            .state
+            .settings
+            .dismissed_notices
+            .insert("tray-hint".into());
+        launcher.quit_requested.store(true, Ordering::Release);
+
+        let output = ctx.run(close_request_input(), |ctx| {
+            launcher.handle_close_request(ctx, true);
+        });
+        let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+        assert!(launcher.exit);
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Close))
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::CancelClose))
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Visible(false)))
+        );
+    }
+
+    #[test]
+    fn viewport_lifecycle_ipc_quit_without_a_close_event_or_tray_exits() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.close_to_tray = true;
+        launcher.quit_requested.store(true, Ordering::Release);
+        let mut frame = eframe::Frame::_new_kittest();
+
+        let output = ctx.run(header_input(Vec::new()), |ctx| {
+            eframe::App::update(&mut launcher, ctx, &mut frame)
+        });
+        let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+        assert!(launcher.exit);
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Close))
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::CancelClose))
+        );
+    }
+
+    #[test]
+    fn viewport_lifecycle_ordinary_close_still_hides_to_the_tray() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.close_to_tray = true;
+        launcher
+            .state
+            .settings
+            .dismissed_notices
+            .insert("tray-hint".into());
+
+        let output = ctx.run(close_request_input(), |ctx| {
+            launcher.handle_close_request(ctx, true);
+        });
+        let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+        assert!(!launcher.exit);
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::CancelClose))
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Visible(false)))
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Close))
+        );
     }
 
     fn m1_apply_event(launcher: &mut Launcher, event: Event) {
