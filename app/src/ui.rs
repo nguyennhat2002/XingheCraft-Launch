@@ -952,7 +952,7 @@ impl Launcher {
                 let drag = ui.interact(
                     Rect::from_min_max(
                         r.left_top() + vec2(175.0, 0.0),
-                        r.right_bottom() - vec2(186.0, 0.0),
+                        r.right_bottom() - vec2(44.0, 0.0),
                     ),
                     Id::new("window-drag"),
                     Sense::click_and_drag(),
@@ -967,11 +967,9 @@ impl Launcher {
                 }
                 ui.painter()
                     .vline(r.left() + 175.0, r.y_range(), Stroke::new(1.0_f32, p.line));
-                let brand = r.left_top() + vec2(28.0, 24.0);
-                style::paint_orbit(ui.painter(), brand, 15.0, p);
-                style::glyph(ui.painter(), brand, 20.0, Glyph::Star, p.text);
+                style::paint_logo(ui.painter(), pos2(28.0, 24.0), 36.0);
                 ui.painter().text(
-                    r.left_top() + vec2(47.0, 24.0),
+                    r.left_top() + vec2(55.0, 24.0),
                     Align2::LEFT_CENTER,
                     "XINGHE",
                     style::display(20.0),
@@ -984,52 +982,68 @@ impl Launcher {
                     p.muted,
                 );
                 let rect =
-                    Rect::from_min_size(r.left_top() + vec2(w - 186.0, 0.0), vec2(186.0, 48.0));
+                    Rect::from_min_size(r.left_top() + vec2(w - 44.0, 0.0), vec2(44.0, 48.0));
                 ui.scope_builder(
                     UiBuilder::new()
                         .max_rect(rect)
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        if style::icon_button(
+                        let menu = style::icon_button(
                             ui,
-                            Glyph::Settings,
-                            self.t("Settings"),
-                            vec2(48.0, 48.0),
+                            Glyph::More,
+                            "Window menu",
+                            vec2(32.0, 36.0),
                             false,
-                        )
-                        .clicked()
-                        {
-                            self.dialog = Some(Dialog::Settings);
+                        );
+                        let popup_id = window_menu_popup_id();
+                        if ui.memory(|m| m.is_popup_open(popup_id)) {
+                            let frame = Frame::popup(ui.style());
+                            let menu_width = 176.0;
+                            let popup_width = menu_width + frame.total_margin().sum().x;
+                            let popup = Area::new(popup_id)
+                                .kind(UiKind::Popup)
+                                .order(Order::Foreground)
+                                .fixed_pos(menu.rect.right_bottom())
+                                .pivot(Align2::RIGHT_TOP)
+                                .default_width(popup_width)
+                                .show(ctx, |ui| {
+                                    frame
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(menu_width);
+                                            if ui.button(self.t("Settings")).clicked() {
+                                                self.dialog = Some(Dialog::Settings);
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                            if ui.button("Minimize").clicked() {
+                                                ctx.send_viewport_cmd(ViewportCommand::Minimized(
+                                                    true,
+                                                ));
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                            if ui.button("Maximize / restore").clicked() {
+                                                ctx.send_viewport_cmd(ViewportCommand::Maximized(
+                                                    !ctx.input(|i| {
+                                                        i.viewport().maximized.unwrap_or(false)
+                                                    }),
+                                                ));
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                            if ui.button("Close").clicked() {
+                                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                        })
+                                        .inner
+                                });
+                            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                                || (menu.clicked_elsewhere() && popup.response.clicked_elsewhere())
+                            {
+                                ui.memory_mut(|m| m.close_popup());
+                            }
                         }
-                        if style::icon_button(
-                            ui,
-                            Glyph::Minimize,
-                            "Minimize",
-                            vec2(46.0, 48.0),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-                        }
-                        if style::icon_button(
-                            ui,
-                            Glyph::Maximize,
-                            "Maximize / restore",
-                            vec2(46.0, 48.0),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            ctx.send_viewport_cmd(ViewportCommand::Maximized(
-                                !ctx.input(|i| i.viewport().maximized.unwrap_or(false)),
-                            ));
-                        }
-                        if style::icon_button(ui, Glyph::Close, "Close", vec2(46.0, 48.0), false)
-                            .clicked()
-                        {
-                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        if menu.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(popup_id));
                         }
                     },
                 );
@@ -2654,6 +2668,10 @@ impl Launcher {
     }
 }
 
+fn window_menu_popup_id() -> Id {
+    Id::new("window-menu-popup")
+}
+
 fn preserved_paths_text(preserved: &[PathBuf]) -> String {
     preserved
         .iter()
@@ -2816,7 +2834,11 @@ impl eframe::App for Launcher {
             self.dialog = Some(Dialog::Settings);
         }
         if self.dialog.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.page = None;
+            if ctx.memory(|m| m.is_popup_open(window_menu_popup_id())) {
+                ctx.memory_mut(|m| m.close_popup());
+            } else {
+                self.page = None;
+            }
         }
         style::paint_background(ctx);
         self.header(ctx);
@@ -3119,6 +3141,474 @@ mod tests {
         }
         launcher.tx.send(event).unwrap();
         launcher.events(&Context::default());
+    }
+
+    fn header_input(events: Vec<egui::Event>) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 600.0))),
+            events,
+            ..RawInput::default()
+        }
+    }
+
+    fn header_fixture(theme: &str) -> (Launcher, Context, tempfile::TempDir) {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut state = State::default();
+        state.settings.theme = theme.into();
+        let mut launcher = m1_launcher_fixture(state, temp.path().to_owned());
+        let ctx = Context::default();
+        style::install_fonts(&ctx);
+        style::apply(&ctx, theme);
+        launcher.last_theme = theme.into();
+        (launcher, ctx, temp)
+    }
+
+    #[test]
+    fn header_uses_one_compact_window_menu_button_in_both_themes() {
+        for theme in ["dark", "light"] {
+            let (mut launcher, ctx, _temp) = header_fixture(theme);
+            let output = ctx.run(header_input(Vec::new()), |ctx| launcher.header(ctx));
+            let controls: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    Shape::Rect(rect)
+                        if rect.rect.top() >= 0.0
+                            && rect.rect.bottom() <= style::HEADER
+                            && rect.rect.right() >= 900.0
+                            && rect.rect.width() < 200.0
+                            && rect.rect.height() >= 30.0 =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+
+            assert_eq!(
+                controls.len(),
+                1,
+                "{theme} header must have exactly one window control"
+            );
+            assert_eq!(controls[0].size(), vec2(32.0, 36.0));
+            assert_eq!(controls[0].center(), pos2(1072.0, 24.0));
+        }
+    }
+
+    fn pointer_frame(pos: Pos2, pressed: bool) -> RawInput {
+        header_input(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+            },
+        ])
+    }
+
+    fn open_window_menu(launcher: &mut Launcher, ctx: &Context) -> FullOutput {
+        let menu_pos = pos2(1072.0, 24.0);
+        let _ = ctx.run(header_input(Vec::new()), |ctx| launcher.header(ctx));
+        let _ = ctx.run(pointer_frame(menu_pos, true), |ctx| launcher.header(ctx));
+        let _ = ctx.run(pointer_frame(menu_pos, false), |ctx| launcher.header(ctx));
+        let _ = ctx.run(header_input(Vec::new()), |ctx| launcher.header(ctx));
+        ctx.run(header_input(Vec::new()), |ctx| launcher.header(ctx))
+    }
+
+    fn rendered_text_center(output: &FullOutput, label: &str) -> Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing rendered text: {label}"))
+    }
+
+    fn click_rendered_text(
+        launcher: &mut Launcher,
+        ctx: &Context,
+        output: &FullOutput,
+        label: &str,
+    ) -> FullOutput {
+        let pos = rendered_text_center(output, label);
+        let _ = ctx.run(pointer_frame(pos, true), |ctx| launcher.header(ctx));
+        ctx.run(pointer_frame(pos, false), |ctx| launcher.header(ctx))
+    }
+
+    fn assert_menu_action_is_visible(output: &FullOutput, label: &str) {
+        let clipped = output
+            .shapes
+            .iter()
+            .find(|clipped| match &clipped.shape {
+                Shape::Text(text) => text.galley.job.text == label,
+                _ => false,
+            })
+            .unwrap_or_else(|| panic!("window menu is missing {label}"));
+        let Shape::Text(text) = &clipped.shape else {
+            unreachable!();
+        };
+        let text_rect = Rect::from_min_size(text.pos, text.galley.size());
+        assert!(
+            clipped.clip_rect.contains_rect(text_rect),
+            "{label} must not be clipped: text={text_rect:?} clip={:?}",
+            clipped.clip_rect
+        );
+        assert!(
+            clipped.clip_rect.width() >= 160.0,
+            "{label} must have a usable menu width: {:?}",
+            clipped.clip_rect
+        );
+    }
+
+    #[test]
+    fn window_menu_opens_with_settings_and_window_actions() {
+        for theme in ["dark", "light"] {
+            let (mut launcher, ctx, _temp) = header_fixture(theme);
+            let output = open_window_menu(&mut launcher, &ctx);
+
+            for label in ["Settings", "Minimize", "Maximize / restore", "Close"] {
+                assert_menu_action_is_visible(&output, label);
+            }
+        }
+    }
+
+    #[test]
+    fn window_menu_closes_when_pressing_escape() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        let _ = open_window_menu(&mut launcher, &ctx);
+        let _ = ctx.run(
+            header_input(vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: Some(Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::default(),
+            }]),
+            |ctx| launcher.header(ctx),
+        );
+        let after = ctx.run(header_input(Vec::new()), |ctx| launcher.header(ctx));
+
+        assert!(!after.shapes.iter().any(|clipped| match &clipped.shape {
+            Shape::Text(text) => text.galley.job.text == "Settings",
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn settings_window_menu_action_opens_the_settings_dialog() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        let output = open_window_menu(&mut launcher, &ctx);
+        let settings = rendered_text_center(&output, "Settings");
+        let _ = ctx.run(pointer_frame(settings, true), |ctx| launcher.header(ctx));
+        let _ = ctx.run(pointer_frame(settings, false), |ctx| launcher.header(ctx));
+
+        assert!(matches!(launcher.dialog, Some(Dialog::Settings)));
+    }
+
+    #[test]
+    fn window_menu_closes_when_clicking_the_header_outside_it() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        let _ = open_window_menu(&mut launcher, &ctx);
+        let outside = pos2(500.0, 24.0);
+        let _ = ctx.run(pointer_frame(outside, true), |ctx| launcher.header(ctx));
+        let _ = ctx.run(pointer_frame(outside, false), |ctx| launcher.header(ctx));
+        let after = ctx.run(header_input(Vec::new()), |ctx| launcher.header(ctx));
+
+        assert!(!after.shapes.iter().any(|clipped| match &clipped.shape {
+            Shape::Text(text) => text.galley.job.text == "Settings",
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn window_menu_closes_after_an_action() {
+        for action in ["Settings", "Minimize", "Maximize / restore", "Close"] {
+            let (mut launcher, ctx, _temp) = header_fixture("dark");
+            let menu = open_window_menu(&mut launcher, &ctx);
+            let _ = click_rendered_text(&mut launcher, &ctx, &menu, action);
+            let after = ctx.run(header_input(Vec::new()), |ctx| launcher.header(ctx));
+
+            for label in ["Settings", "Minimize", "Maximize / restore", "Close"] {
+                assert!(
+                    !after.shapes.iter().any(|clipped| match &clipped.shape {
+                        Shape::Text(text) => text.galley.job.text == label,
+                        _ => false,
+                    }),
+                    "{action} must close the window menu"
+                );
+            }
+        }
+    }
+
+    fn full_catalog_input(events: Vec<egui::Event>) -> RawInput {
+        let mut input = header_input(events);
+        input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 760.0)));
+        input
+    }
+
+    fn open_full_catalog_window_menu(
+        launcher: &mut Launcher,
+        ctx: &Context,
+        frame: &mut eframe::Frame,
+    ) -> FullOutput {
+        let _ = ctx.run(full_catalog_input(Vec::new()), |ctx| {
+            eframe::App::update(launcher, ctx, frame)
+        });
+        let pos = pos2(1098.0, 24.0);
+        let _ = ctx.run(
+            full_catalog_input(vec![egui::Event::PointerMoved(pos)]),
+            |ctx| eframe::App::update(launcher, ctx, frame),
+        );
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                full_catalog_input(vec![egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::default(),
+                }]),
+                |ctx| eframe::App::update(launcher, ctx, frame),
+            );
+        }
+        let _ = ctx.run(full_catalog_input(Vec::new()), |ctx| {
+            eframe::App::update(launcher, ctx, frame)
+        });
+        ctx.run(full_catalog_input(Vec::new()), |ctx| {
+            eframe::App::update(launcher, ctx, frame)
+        })
+    }
+
+    #[test]
+    fn full_catalog_ui_opens_the_window_menu_at_the_production_size() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        let mut frame = eframe::Frame::_new_kittest();
+        let output = open_full_catalog_window_menu(&mut launcher, &ctx, &mut frame);
+
+        for label in ["Settings", "Minimize", "Maximize / restore", "Close"] {
+            assert_menu_action_is_visible(&output, label);
+        }
+    }
+
+    #[test]
+    fn full_catalog_ui_closes_the_window_menu_when_pressing_escape() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = open_full_catalog_window_menu(&mut launcher, &ctx, &mut frame);
+        let _ = ctx.run(
+            full_catalog_input(vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: Some(Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::default(),
+            }]),
+            |ctx| eframe::App::update(&mut launcher, ctx, &mut frame),
+        );
+        let after = ctx.run(full_catalog_input(Vec::new()), |ctx| {
+            eframe::App::update(&mut launcher, ctx, &mut frame)
+        });
+
+        assert!(!after.shapes.iter().any(|clipped| match &clipped.shape {
+            Shape::Text(text) => text.galley.job.text == "Settings",
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn full_catalog_ui_escape_closes_the_window_menu_without_closing_settings() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = open_full_catalog_window_menu(&mut launcher, &ctx, &mut frame);
+        let _ = ctx.run(
+            full_catalog_input(vec![egui::Event::Key {
+                key: Key::Comma,
+                physical_key: Some(Key::Comma),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            }]),
+            |ctx| eframe::App::update(&mut launcher, ctx, &mut frame),
+        );
+        assert!(matches!(launcher.dialog, Some(Dialog::Settings)));
+        assert!(ctx.memory(|m| m.is_popup_open(window_menu_popup_id())));
+
+        let _ = ctx.run(
+            full_catalog_input(vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: Some(Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::default(),
+            }]),
+            |ctx| eframe::App::update(&mut launcher, ctx, &mut frame),
+        );
+
+        assert!(!ctx.memory(|m| m.is_popup_open(window_menu_popup_id())));
+        assert!(matches!(launcher.dialog, Some(Dialog::Settings)));
+    }
+
+    #[test]
+    fn minimize_window_menu_action_minimizes_the_viewport() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        let menu = open_window_menu(&mut launcher, &ctx);
+        let output = click_rendered_text(&mut launcher, &ctx, &menu, "Minimize");
+
+        assert!(
+            output.viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Minimized(true)))
+        );
+    }
+
+    #[test]
+    fn maximize_window_menu_action_toggles_the_viewport_state() {
+        for maximized in [false, true] {
+            let (mut launcher, ctx, _temp) = header_fixture("dark");
+            let menu = open_window_menu(&mut launcher, &ctx);
+            let pos = rendered_text_center(&menu, "Maximize / restore");
+            let mut pressed = pointer_frame(pos, true);
+            let mut released = pointer_frame(pos, false);
+            for input in [&mut pressed, &mut released] {
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .maximized = Some(maximized);
+            }
+            let _ = ctx.run(pressed, |ctx| launcher.header(ctx));
+            let output = ctx.run(released, |ctx| launcher.header(ctx));
+
+            assert!(output.viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Maximized(value) if *value == !maximized)));
+        }
+    }
+
+    #[test]
+    fn close_window_menu_action_closes_the_viewport() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        let menu = open_window_menu(&mut launcher, &ctx);
+        let output = click_rendered_text(&mut launcher, &ctx, &menu, "Close");
+
+        assert!(
+            output.viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Close))
+        );
+    }
+
+    #[test]
+    fn header_paints_the_cached_wide_brand_logo_in_both_themes() {
+        for theme in ["dark", "light"] {
+            let (mut launcher, ctx, _temp) = header_fixture(theme);
+            let first = ctx.run(header_input(Vec::new()), |ctx| launcher.header(ctx));
+            let (logo_id, logo_meta) = ctx
+                .tex_manager()
+                .read()
+                .allocated()
+                .find(|(_, meta)| meta.name == "xinghe-logo-blue")
+                .map(|(&id, meta)| (id, meta.clone()))
+                .expect("the header must load the approved brand logo");
+            assert!(logo_meta.size[0] as f32 / logo_meta.size[1] as f32 > 1.5);
+
+            let logo = first
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    Shape::Mesh(mesh) if mesh.texture_id == logo_id => Some(mesh),
+                    _ => None,
+                })
+                .expect("the header must paint the approved brand logo");
+            let bounds = logo.vertices.iter().fold(Rect::NOTHING, |bounds, vertex| {
+                bounds.union(Rect::from_center_size(vertex.pos, Vec2::ZERO))
+            });
+            assert!(bounds.width() / bounds.height() > 1.5);
+            assert!(bounds.center().distance(pos2(28.0, 24.0)) < 0.1);
+            assert!(bounds.left() >= 10.0 && bounds.right() <= 46.0);
+            assert!(bounds.top() >= 12.0 && bounds.bottom() <= 36.0);
+
+            let second = ctx.run(header_input(Vec::new()), |ctx| launcher.header(ctx));
+            assert!(
+                !second
+                    .textures_delta
+                    .set
+                    .iter()
+                    .any(|(id, _)| *id == logo_id)
+            );
+            let manager = ctx.tex_manager();
+            let textures = manager.read();
+            let logo_textures: Vec<_> = textures
+                .allocated()
+                .filter(|(_, meta)| meta.name == "xinghe-logo-blue")
+                .collect();
+            assert_eq!(logo_textures.len(), 1, "the logo texture must be cached");
+            assert_eq!(*logo_textures[0].0, logo_id);
+            assert!(second.shapes.iter().any(|clipped| matches!(
+                &clipped.shape,
+                Shape::Mesh(mesh) if mesh.texture_id == logo_id
+            )));
+        }
+    }
+
+    #[test]
+    fn expanded_header_drag_region_starts_dragging_beside_the_menu() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        let start = pos2(1000.0, 24.0);
+        let _ = ctx.run(header_input(Vec::new()), |ctx| launcher.header(ctx));
+        let _ = ctx.run(
+            header_input(vec![egui::Event::PointerMoved(start)]),
+            |ctx| launcher.header(ctx),
+        );
+        let _ = ctx.run(pointer_frame(start, true), |ctx| launcher.header(ctx));
+        let output = ctx.run(
+            header_input(vec![egui::Event::PointerMoved(start + vec2(12.0, 0.0))]),
+            |ctx| launcher.header(ctx),
+        );
+
+        assert!(
+            output.viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::StartDrag))
+        );
+    }
+
+    #[test]
+    fn expanded_header_drag_region_preserves_double_click_maximize() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        let pos = pos2(1000.0, 24.0);
+        let _ = ctx.run(header_input(Vec::new()), |ctx| launcher.header(ctx));
+        let mut hover = header_input(vec![egui::Event::PointerMoved(pos)]);
+        hover.time = Some(0.9);
+        let _ = ctx.run(hover, |ctx| launcher.header(ctx));
+
+        let mut first_down = pointer_frame(pos, true);
+        first_down.time = Some(1.0);
+        let _ = ctx.run(first_down, |ctx| launcher.header(ctx));
+        let mut first_up = pointer_frame(pos, false);
+        first_up.time = Some(1.05);
+        let _ = ctx.run(first_up, |ctx| launcher.header(ctx));
+        let mut second_down = pointer_frame(pos, true);
+        second_down.time = Some(1.1);
+        let _ = ctx.run(second_down, |ctx| launcher.header(ctx));
+        let mut second_up = pointer_frame(pos, false);
+        second_up.time = Some(1.15);
+        let output = ctx.run(second_up, |ctx| launcher.header(ctx));
+
+        assert!(
+            output.viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Maximized(true)))
+        );
     }
 
     #[test]

@@ -19,6 +19,10 @@
             InstallScope="perUser"
             InstallPrivileges="limited"
             SummaryCodepage="1252" />
+        <Icon
+            Id="XingheAppIcon"
+            SourceFile="$(var.CargoTargetDir)\..\assets\images\xinghe-logo-blue.ico" />
+        <Property Id="ARPPRODUCTICON" Value="XingheAppIcon" />
         <MajorUpgrade
             Schedule="afterInstallInitialize"
             MigrateFeatures="yes"

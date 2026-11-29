@@ -131,6 +131,41 @@ pub fn galaxy_background(dark: bool) -> ColorImage {
     )
 }
 
+pub fn logo_image() -> ColorImage {
+    let image = image::load_from_memory(include_bytes!("../assets/images/xinghe-logo-blue.png"))
+        .expect("static Xinghe logo must decode")
+        .to_rgba8();
+    ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    )
+}
+
+fn logo_texture_id() -> Id {
+    Id::new("xinghe-brand-logo-texture")
+}
+
+fn logo_texture(ctx: &Context) -> TextureHandle {
+    if let Some(texture) = ctx.data(|data| data.get_temp::<TextureHandle>(logo_texture_id())) {
+        return texture;
+    }
+    let texture = ctx.load_texture("xinghe-logo-blue", logo_image(), TextureOptions::LINEAR);
+    ctx.data_mut(|data| data.insert_temp(logo_texture_id(), texture.clone()));
+    texture
+}
+
+pub fn paint_logo(painter: &Painter, center: Pos2, width: f32) {
+    let texture = logo_texture(painter.ctx());
+    let [image_width, image_height] = texture.size();
+    let height = width * image_height as f32 / image_width as f32;
+    painter.image(
+        texture.id(),
+        Rect::from_center_size(center, vec2(width, height)),
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
 fn background_id(dark: bool) -> Id {
     Id::new(if dark {
         "xinghe-galaxy-background-dark"
@@ -561,13 +596,10 @@ pub fn button(ui: &mut Ui, text: &str, width: f32, primary: bool) -> Response {
 
 #[derive(Clone, Copy)]
 pub enum Glyph {
-    Settings,
     Refresh,
     Grid,
     List,
     Close,
-    Minimize,
-    Maximize,
     Back,
     External,
     Folder,
@@ -608,17 +640,6 @@ pub fn glyph(p: &Painter, center: Pos2, size: f32, icon: Glyph, color: Color32) 
             line((-5.0, -5.0), (5.0, 5.0));
             line((-5.0, 5.0), (5.0, -5.0));
         }
-        Glyph::Minimize => {
-            line((-5.0, 0.0), (5.0, 0.0));
-        }
-        Glyph::Maximize => {
-            p.rect_stroke(
-                Rect::from_center_size(center, vec2(9.0, 9.0) * s),
-                0,
-                stroke,
-                StrokeKind::Inside,
-            );
-        }
         Glyph::List => {
             for y in [-5.0, 0.0, 5.0] {
                 line((-6.0, y), (6.0, y));
@@ -638,15 +659,6 @@ pub fn glyph(p: &Painter, center: Pos2, size: f32, icon: Glyph, color: Color32) 
         Glyph::More => {
             for x in [-4.0, 0.0, 4.0] {
                 p.circle_filled(point(x, 0.0), 0.8 * s, color);
-            }
-        }
-        Glyph::Settings => {
-            p.circle_stroke(center, 4.0 * s, stroke);
-            p.circle_stroke(center, 1.5 * s, stroke);
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::TAU / 8.0;
-                let d = vec2(a.cos(), a.sin());
-                p.line_segment([center + d * 5.0 * s, center + d * 7.0 * s], stroke);
             }
         }
         Glyph::Refresh => {
@@ -828,6 +840,38 @@ mod tests {
             .map(|pixel| luminance(*pixel))
             .sum::<f32>()
             / image.pixels.len() as f32
+    }
+
+    #[test]
+    fn brand_logo_preserves_the_wide_blue_x_spacecraft_artwork() {
+        use sha2::{Digest, Sha256};
+
+        let bytes = include_bytes!("../assets/images/xinghe-logo-blue.png");
+        let digest = Sha256::digest(bytes);
+        assert_eq!(
+            format!("{digest:x}"),
+            "34e7b93a049ddfbbea6c7f3865b575a26bb38563167d3bb97c9440535b615ef1"
+        );
+        let rgba = image::load_from_memory(bytes)
+            .expect("static Xinghe logo must decode")
+            .to_rgba8();
+        assert!(
+            rgba.pixels().all(|pixel| {
+                pixel.0[3] <= 16 || pixel.0[0].max(pixel.0[1]).max(pixel.0[2]) > 8
+            }),
+            "the black background must be transparent"
+        );
+        let image = logo_image();
+        let [width, height] = image.size;
+        assert_eq!(image.size, [892, 553]);
+        assert!(width as f32 / height as f32 > 1.5);
+        assert!(image.pixels.iter().any(|pixel| pixel.a() == 0));
+        assert!(image.pixels.iter().any(|pixel| {
+            pixel.a() > 16 && pixel.b() > 128 && u16::from(pixel.b()) > u16::from(pixel.r()) * 5 / 4
+        }));
+        assert!(image.pixels.iter().any(|pixel| {
+            pixel.a() > 16 && pixel.r() > 180 && pixel.g() > 180 && pixel.b() > 180
+        }));
     }
 
     #[test]
