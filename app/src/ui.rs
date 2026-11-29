@@ -1143,26 +1143,25 @@ impl Launcher {
                     "READY · WINDOWS X64".into()
                 };
                 style::paint_hud(ui, r.left_top() + vec2(20.0, 10.0), &status, p.faint);
-                let rect = Rect::from_min_size(r.right_top() - vec2(152.0, 0.0), vec2(144.0, 34.0));
-                ui.scope_builder(
-                    UiBuilder::new()
-                        .max_rect(rect)
-                        .layout(Layout::left_to_right(Align::Center)),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        if style::icon_button(
-                            ui,
-                            Glyph::Star,
-                            self.t("About"),
-                            vec2(30.0, 28.0),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.dialog = Some(Dialog::About);
-                        }
-                    },
+                let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+                let galley = ui.fonts(|f| f.layout_job(style::hud(&version, p.faint, false)));
+                let pos = pos2(
+                    r.right() - 20.0 - galley.size().x,
+                    r.center().y - galley.size().y * 0.5,
                 );
+                let about = self.t("About").to_owned();
+                let response = ui
+                    .interact(
+                        Rect::from_min_size(pos, galley.size()).expand(6.0),
+                        Id::new("footer-version"),
+                        Sense::click(),
+                    )
+                    .on_hover_text(&about);
+                response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &about));
+                ui.painter().galley(pos, galley, p.faint);
+                if response.clicked() {
+                    self.dialog = Some(Dialog::About);
+                }
             });
     }
     fn open_url(&mut self, url: &str) {
@@ -3437,6 +3436,30 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing rendered text: {label}"))
+    }
+
+    #[test]
+    fn footer_shows_the_running_version_and_opens_about() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        let output = ctx.run(header_input(Vec::new()), |ctx| launcher.footer(ctx));
+        let version = format!("V{}", env!("CARGO_PKG_VERSION"));
+        let center = rendered_text_center(&output, &version);
+        assert!(center.x > 900.0);
+        assert!(
+            !output.shapes.iter().any(|clipped| match &clipped.shape {
+                Shape::Rect(rect) => {
+                    rect.rect.width() < 60.0
+                        && rect.rect.height() < 40.0
+                        && rect.rect.right() > 900.0
+                }
+                _ => false,
+            }),
+            "the footer must not render the old icon button"
+        );
+
+        let _ = ctx.run(pointer_frame(center, true), |ctx| launcher.footer(ctx));
+        let _ = ctx.run(pointer_frame(center, false), |ctx| launcher.footer(ctx));
+        assert!(matches!(launcher.dialog, Some(Dialog::About)));
     }
 
     fn click_rendered_text(
