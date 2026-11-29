@@ -4568,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "xinghe-launcher"
-version = "0.13.5"
+version = "0.13.6"
 dependencies = [
  "chrono",
  "eframe",

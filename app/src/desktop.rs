@@ -20,7 +20,7 @@ impl Default for MutexWaitPolicy {
     fn default() -> Self {
         Self {
             retry_delay: std::time::Duration::from_millis(250),
-            timeout: std::time::Duration::from_secs(60),
+            timeout: std::time::Duration::from_secs(10),
         }
     }
 }
@@ -425,6 +425,18 @@ fn post_ipc_message(window: isize, message: u32) -> bool {
 }
 
 #[cfg(windows)]
+fn main_window_title() -> &'static str {
+    #[cfg(test)]
+    {
+        "Xinghe Launcher Test"
+    }
+    #[cfg(not(test))]
+    {
+        "Xinghe Launcher"
+    }
+}
+
+#[cfg(windows)]
 fn find_main_window() -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM},
@@ -456,7 +468,7 @@ fn find_main_window() -> Option<windows_sys::Win32::Foundation::HWND> {
 
     let mut search = Search {
         process_id: unsafe { GetCurrentProcessId() },
-        title: "Xinghe Launcher".encode_utf16().collect(),
+        title: main_window_title().encode_utf16().collect(),
         found: None,
     };
     unsafe {
@@ -489,6 +501,173 @@ fn request_main_window_close() {
             let _ = PostMessageW(window, WM_CLOSE, 0, 0);
         }
     }
+}
+
+#[cfg(windows)]
+fn current_executable_path() -> Option<String> {
+    std::env::current_exe()
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
+fn launcher_image_matches(image: &str, current: &str) -> bool {
+    use std::path::Path;
+
+    if image.eq_ignore_ascii_case(current) {
+        return true;
+    }
+    let path = Path::new(image);
+    if path.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .eq_ignore_ascii_case("xinghe-launcher.exe")
+    }) {
+        return true;
+    }
+    path.extension()
+        .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("rbf"))
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|parent| parent.to_string_lossy().eq_ignore_ascii_case("Config.Msi"))
+}
+
+#[cfg(windows)]
+fn process_matches_current_executable(process_id: u32, current: &str) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut path = [0_u16; 32768];
+    let mut length = path.len() as u32;
+    let read = unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut length) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    read != 0
+        && launcher_image_matches(&String::from_utf16_lossy(&path[..length as usize]), current)
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct LegacyWindow {
+    window: windows_sys::Win32::Foundation::HWND,
+    process_id: u32,
+    visible: bool,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn collect_legacy_windows(
+    window: windows_sys::Win32::Foundation::HWND,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    let windows = unsafe { &mut *(lparam as *mut Vec<LegacyWindow>) };
+    let mut title = [0_u16; 64];
+    let length = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) };
+    if length <= 0 || String::from_utf16_lossy(&title[..length as usize]) != main_window_title() {
+        return 1;
+    }
+    let mut process_id = 0;
+    unsafe {
+        GetWindowThreadProcessId(window, &mut process_id);
+    }
+    if process_id != unsafe { GetCurrentProcessId() } {
+        windows.push(LegacyWindow {
+            window,
+            process_id,
+            visible: unsafe { IsWindowVisible(window) != 0 },
+        });
+    }
+    1
+}
+
+#[cfg(windows)]
+fn legacy_windows() -> Vec<LegacyWindow> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    let mut windows = Vec::new();
+    unsafe {
+        EnumWindows(
+            Some(collect_legacy_windows),
+            (&mut windows as *mut Vec<LegacyWindow>) as isize,
+        );
+    }
+    windows
+}
+
+#[cfg(windows)]
+fn activate_legacy_window() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+
+    let Some(current) = current_executable_path() else {
+        return false;
+    };
+    let Some(window) = legacy_windows().into_iter().find(|window| {
+        window.visible && process_matches_current_executable(window.process_id, &current)
+    }) else {
+        return false;
+    };
+    unsafe {
+        ShowWindow(window.window, SW_RESTORE);
+        SetForegroundWindow(window.window);
+    }
+    true
+}
+
+#[cfg(windows)]
+fn terminate_hidden_legacy_instances() -> Result<usize, String> {
+    use windows_sys::Win32::{
+        Storage::FileSystem::SYNCHRONIZE,
+        System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+            WaitForSingleObject,
+        },
+    };
+
+    let current = current_executable_path()
+        .ok_or_else(|| "Could not resolve the running Xinghe Launcher path.".to_string())?;
+    let mut process_ids = Vec::new();
+    for window in legacy_windows() {
+        if !window.visible
+            && !process_ids.contains(&window.process_id)
+            && process_matches_current_executable(window.process_id, &current)
+        {
+            process_ids.push(window.process_id);
+        }
+    }
+    let mut stopped = 0;
+    for process_id in process_ids {
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                0,
+                process_id,
+            )
+        };
+        if handle.is_null() {
+            continue;
+        }
+        if unsafe { TerminateProcess(handle, 1) } != 0 {
+            stopped += 1;
+            unsafe {
+                WaitForSingleObject(handle, 5_000);
+            }
+        }
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+    Ok(stopped)
 }
 
 #[cfg(windows)]
@@ -738,7 +917,30 @@ impl Instance {
                 Ok(()) => Ok(None),
                 Err(error) => match Self::try_acquire()? {
                     Some(instance) => Ok(Some(instance)),
-                    None => Err(error),
+                    None => {
+                        if activate_legacy_window() {
+                            return Ok(None);
+                        }
+                        let stopped = terminate_hidden_legacy_instances()
+                            .map_err(|takeover| format!("{error} {takeover}"))?;
+                        if stopped == 0 {
+                            return match Self::try_acquire()? {
+                                Some(instance) => Ok(Some(instance)),
+                                None => Err(error),
+                            };
+                        }
+                        wait_for_instance(
+                            MutexWaitPolicy {
+                                retry_delay: std::time::Duration::from_millis(50),
+                                timeout: std::time::Duration::from_secs(5),
+                            },
+                            Self::try_acquire,
+                            std::time::Instant::now,
+                            std::thread::sleep,
+                        )
+                        .map(Some)
+                        .map_err(|wait| format!("{error} {wait}"))
+                    }
                 },
             },
         }
@@ -762,12 +964,31 @@ impl Instance {
     }
 
     pub fn acquire_after_update() -> Result<(Self, IpcEvents), String> {
-        wait_for_instance(
+        match wait_for_instance(
             MutexWaitPolicy::default(),
             Self::try_acquire,
             std::time::Instant::now,
             std::thread::sleep,
-        )
+        ) {
+            Ok(instance) => Ok(instance),
+            Err(wait_error) => {
+                let stopped = terminate_hidden_legacy_instances()
+                    .map_err(|takeover| format!("{wait_error} {takeover}"))?;
+                if stopped == 0 {
+                    return Err(wait_error);
+                }
+                wait_for_instance(
+                    MutexWaitPolicy {
+                        retry_delay: std::time::Duration::from_millis(50),
+                        timeout: std::time::Duration::from_secs(5),
+                    },
+                    Self::try_acquire,
+                    std::time::Instant::now,
+                    std::thread::sleep,
+                )
+                .map_err(|wait| format!("{wait_error} {wait}"))
+            }
+        }
     }
 }
 
@@ -796,6 +1017,27 @@ mod tests {
             retry_delay: Duration::from_millis(100),
             timeout: Duration::from_millis(timeout_ms),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launcher_image_matching_accepts_installs_and_msi_rollback_files() {
+        let current = r"C:\Users\Nhat\AppData\Local\Xinghe Launcher\xinghe-launcher.exe";
+        assert!(launcher_image_matches(current, current));
+        assert!(launcher_image_matches(
+            r"C:\USERS\NHAT\APPDATA\LOCAL\XINGHE LAUNCHER\XINGHE-LAUNCHER.EXE",
+            current
+        ));
+        assert!(launcher_image_matches(
+            r"C:\Program Files\Xinghe\xinghe-launcher.exe",
+            current
+        ));
+        assert!(launcher_image_matches(
+            r"C:\Config.Msi\ab867b9.rbf",
+            current
+        ));
+        assert!(!launcher_image_matches(r"C:\Config.Msi\other.exe", current));
+        assert!(!launcher_image_matches(r"C:\Temp\xinghe.rbf", current));
     }
 
     #[test]
@@ -1109,6 +1351,213 @@ mod tests {
             Ok(_) => panic!("an unreachable primary must not be reported as activated"),
         };
         assert!(error.contains("Could not activate"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ipc_window_process_helper() {
+        let Ok(ready) = std::env::var("XINGHE_TEST_IPC_READY") else {
+            return;
+        };
+        let (_ipc, _events) = IpcWindow::new().expect("IPC window should start");
+        let class = ipc_class_name();
+        let class = String::from_utf16(&class[..class.len() - 1]).expect("IPC class is UTF-16");
+        std::fs::write(ready, class).expect("write IPC ready marker");
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ipc_window_is_discoverable_from_another_process() {
+        use std::process::{Command, Stdio};
+
+        struct KillOnDrop(std::process::Child);
+
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let _guard = IPC_TEST_LOCK.lock().unwrap();
+        let ready_dir = tempfile::tempdir().expect("IPC ready marker directory");
+        let ready = ready_dir.path().join("ready");
+        let child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "desktop::tests::ipc_window_process_helper",
+                "--nocapture",
+            ])
+            .env("XINGHE_TEST_IPC_READY", &ready)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn IPC helper");
+        let mut holder = KillOnDrop(child);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                matches!(holder.0.try_wait(), Ok(None)),
+                "IPC helper exited before it became ready"
+            );
+            if std::time::Instant::now() >= deadline {
+                panic!("IPC helper did not become ready");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let class = std::fs::read_to_string(&ready).expect("read IPC ready marker");
+        let class: Vec<u16> = class.encode_utf16().chain(Some(0)).collect();
+        let window = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(
+                class.as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        assert!(
+            !window.is_null(),
+            "another process must be able to find the IPC window"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_instance_process_helper() {
+        let Ok(name) = std::env::var("XINGHE_TEST_STALE_MUTEX") else {
+            return;
+        };
+        let ready = std::env::var("XINGHE_TEST_STALE_READY").expect("ready marker path");
+        let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            SetLastError(0);
+        }
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        assert!(!handle.is_null());
+        assert_ne!(unsafe { GetLastError() }, 183);
+
+        use windows_sys::Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, RegisterClassW, WNDCLASSW, WS_OVERLAPPED,
+            },
+        };
+
+        unsafe extern "system" fn stale_window_proc(
+            window: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+
+        let class_name = format!("XingheLauncher.StaleTest.{}", unsafe {
+            GetCurrentProcessId()
+        })
+        .encode_utf16()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+        let title = main_window_title()
+            .encode_utf16()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(stale_window_proc),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr(),
+            ..Default::default()
+        };
+        assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!window.is_null(), "stale window should be created");
+
+        std::fs::write(ready, b"ready").expect("write ready marker");
+        std::thread::sleep(Duration::from_secs(30));
+        unsafe {
+            DestroyWindow(window);
+            CloseHandle(handle);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launch_takes_over_an_unreachable_legacy_instance() {
+        use std::process::{Command, Stdio};
+
+        struct KillOnDrop(std::process::Child);
+
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let _guard = IPC_TEST_LOCK.lock().unwrap();
+        let name = mutex_name();
+        let name = String::from_utf16(&name[..name.len() - 1]).expect("mutex name must be UTF-16");
+        let ready_dir = tempfile::tempdir().expect("ready marker directory");
+        let ready = ready_dir.path().join("ready");
+        let child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "desktop::tests::stale_instance_process_helper",
+                "--nocapture",
+            ])
+            .env("XINGHE_TEST_STALE_MUTEX", &name)
+            .env("XINGHE_TEST_STALE_READY", &ready)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stale instance helper");
+        let mut holder = KillOnDrop(child);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                matches!(holder.0.try_wait(), Ok(None)),
+                "stale instance helper exited before it acquired the mutex"
+            );
+            if std::time::Instant::now() >= deadline {
+                panic!("stale instance helper did not become ready");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let result = Instance::acquire_with_policy(ActivationPolicy {
+            retry_delay: Duration::from_millis(20),
+            timeout: Duration::from_millis(200),
+        });
+        let Some((instance, _events)) = result.expect("launcher must take over the stale instance")
+        else {
+            panic!("the launcher must become primary after stopping the stale instance");
+        };
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while matches!(holder.0.try_wait(), Ok(None)) {
+            if std::time::Instant::now() >= deadline {
+                panic!("the stale instance must be terminated before startup continues");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(instance);
     }
 
     #[cfg(windows)]
@@ -1508,7 +1957,7 @@ mod tests {
             .encode_utf16()
             .chain(Some(0))
             .collect::<Vec<_>>();
-        let title = "Xinghe Launcher"
+        let title = main_window_title()
             .encode_utf16()
             .chain(Some(0))
             .collect::<Vec<_>>();
