@@ -299,10 +299,10 @@ jobs:
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
           ./app/smoke-upgrade.ps1 `
-            -CurrentNormalMsi (Join-Path current-assets "xinghe-launcher-windows-x64-$env:RELEASE_VERSION.msi") `
-            -CurrentRollbackMsi (Join-Path current-assets "xinghe-launcher-windows-x64-$env:RELEASE_VERSION-rollback.msi") `
-            -PreviousNormalMsi (Join-Path previous-assets "xinghe-launcher-windows-x64-$env:PREVIOUS_VERSION.msi") `
-            -PreviousRollbackMsi (Join-Path previous-assets $env:PREVIOUS_ROLLBACK_NAME) `
+            -CurrentNormalMsi (Join-Path $env:GITHUB_WORKSPACE "current-assets/xinghe-launcher-windows-x64-$env:RELEASE_VERSION.msi") `
+            -CurrentRollbackMsi (Join-Path $env:GITHUB_WORKSPACE "current-assets/xinghe-launcher-windows-x64-$env:RELEASE_VERSION-rollback.msi") `
+            -PreviousNormalMsi (Join-Path $env:GITHUB_WORKSPACE "previous-assets/xinghe-launcher-windows-x64-$env:PREVIOUS_VERSION.msi") `
+            -PreviousRollbackMsi (Join-Path $env:GITHUB_WORKSPACE "previous-assets/$env:PREVIOUS_ROLLBACK_NAME") `
             -ExpectedCurrentVersion $env:RELEASE_VERSION `
             -ExpectedPreviousVersion $env:PREVIOUS_VERSION `
             -WorkDir (Join-Path $env:GITHUB_WORKSPACE "smoke-work") `
