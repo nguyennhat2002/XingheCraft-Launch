@@ -565,9 +565,9 @@ public static class XingheSmokeNative {
     private static extern IntPtr FindWindowW(string className, string windowName);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", EntryPoint = "IsWindowVisible")]
     private static extern bool IsWindowVisibleNative(IntPtr window);
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", EntryPoint = "IsWindow")]
     private static extern bool IsWindowNative(IntPtr window);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowTextW(IntPtr window, StringBuilder text, int count);
