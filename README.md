@@ -24,11 +24,11 @@ Then build:
 ```powershell
 powershell -ExecutionPolicy Bypass -File app\build-msi.ps1 -Variant Both
 powershell -ExecutionPolicy Bypass -File app\verify-msi.ps1 `
-  -MsiPath app\dist\xinghe-launcher-windows-x64-0.13.11.msi `
-  -ExpectedVersion 0.13.11 -Intent Normal
+  -MsiPath app\dist\xinghe-launcher-windows-x64-0.13.12.msi `
+  -ExpectedVersion 0.13.12 -Intent Normal
 powershell -ExecutionPolicy Bypass -File app\verify-msi.ps1 `
-  -MsiPath app\dist\xinghe-launcher-windows-x64-0.13.11-rollback.msi `
-  -ExpectedVersion 0.13.11 -Intent Rollback
+  -MsiPath app\dist\xinghe-launcher-windows-x64-0.13.12-rollback.msi `
+  -ExpectedVersion 0.13.12 -Intent Rollback
 ```
 
 The script provisions the pinned WiX Toolset 3.14.1 archive into `%LOCALAPPDATA%\XingheBuildTools` and writes the explicit Normal and Rollback MSIs under `app\dist\` by default. Relative `-OutputDir` values resolve under `app\`.
@@ -40,8 +40,8 @@ The script provisions the pinned WiX Toolset 3.14.1 archive into `%LOCALAPPDATA%
 3. Push an annotated tag `vX.Y.Z`.
 
 ```powershell
-git tag -a v0.13.11 -m "Xinghe Launcher 0.13.11"
-git push origin v0.13.11
+git tag -a v0.13.12 -m "Xinghe Launcher 0.13.12"
+git push origin v0.13.12
 ```
 
 The tag starts the three-job `.github/workflows/release.yml`: **Build** runs formatting, Clippy and tests, builds/verifies both MSIs and writes `SHA256SUMS.txt`; **Smoke** resolves and verifies the exact previous stable release and runs the real-process N-1 → Current → N-1 gate; **Publish** additively backfills the exact N-1 Rollback asset and only makes the Current release public after all digest and asset assertions. N-2 is never used as a fallback.

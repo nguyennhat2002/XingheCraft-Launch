@@ -274,9 +274,19 @@ function Install-SoftwareOpenGl {
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
             throw "Software OpenGL runtime is missing $name in $SourceDir"
         }
-        Copy-Item -LiteralPath $source -Destination (Join-Path $installDir $name) -Force
+        $destination = Join-Path $installDir $name
+        if (Test-Path -LiteralPath $destination -PathType Leaf) {
+            $sourceHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+            $destinationHash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash
+            if ($sourceHash -ceq $destinationHash) { continue }
+        }
+        Copy-Item -LiteralPath $source -Destination $destination -Force
     }
-    [IO.File]::WriteAllText("$InstallExe.local", "", (New-Object Text.UTF8Encoding($false)))
+    $localMarker = "$InstallExe.local"
+    if (-not (Test-Path -LiteralPath $localMarker -PathType Leaf) -or
+        (Get-Item -LiteralPath $localMarker).Length -ne 0) {
+        [IO.File]::WriteAllText($localMarker, "", (New-Object Text.UTF8Encoding($false)))
+    }
 }
 
 function Quote-WindowsArgument {
