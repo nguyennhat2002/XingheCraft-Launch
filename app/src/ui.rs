@@ -243,20 +243,26 @@ fn save_state(state: &State, data: &Path, capabilities: Capabilities) -> Result<
     state.save(data)
 }
 
-fn diagnostics_status_text(status: &diagnostics::LoggerStatus) -> String {
+fn diagnostics_status_text(status: &diagnostics::LoggerStatus, lang: &str) -> String {
     if let Some(error) = &status.last_error {
         if status.initialized {
-            format!("Logging error: {error}")
+            format!("{}: {error}", i18n::tr(lang, "Logging error"))
         } else {
-            format!("Logging unavailable: {error}")
+            format!("{}: {error}", i18n::tr(lang, "Logging unavailable"))
         }
     } else if status.initialized {
         status.log_dir.as_ref().map_or_else(
-            || "Logging active".to_owned(),
-            |directory| format!("Logging active: {}", directory.display()),
+            || i18n::tr(lang, "Logging active").to_owned(),
+            |directory| {
+                format!(
+                    "{}: {}",
+                    i18n::tr(lang, "Logging active"),
+                    directory.display()
+                )
+            },
         )
     } else {
-        "Logging unavailable".to_owned()
+        i18n::tr(lang, "Logging unavailable").to_owned()
     }
 }
 
@@ -2617,8 +2623,8 @@ impl Launcher {
         ui.set_width(width);
         Frame::new().inner_margin(Margin::same(24)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
-                style::glyph(ui.painter(), r.center(), 42.0, Glyph::Star, p.blue);
+                let (r, _) = ui.allocate_exact_size(vec2(60.0, 56.0), Sense::hover());
+                style::paint_logo(ui.painter(), r.center(), 56.0);
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new(self.t("Settings")).font(style::display(26.0)));
@@ -2689,14 +2695,14 @@ impl Launcher {
                     }
                 });
         });
-        style::section(ui, "Diagnostics", |ui| {
+        style::section(ui, t("Diagnostics"), |ui| {
             let status = diagnostics::status();
-            ui.label(diagnostics_status_text(&status));
+            ui.label(diagnostics_status_text(&status, &lang));
             ui.horizontal_wrapped(|ui| {
-                if style::button(ui, "Copy diagnostics", 190.0, false).clicked() {
+                if style::button(ui, t("Copy diagnostics"), 190.0, false).clicked() {
                     self.copy_diagnostics();
                 }
-                if style::button(ui, "Open log folder", 190.0, false).clicked() {
+                if style::button(ui, t("Open log folder"), 190.0, false).clicked() {
                     self.open_log_folder();
                 }
             });
@@ -2750,7 +2756,7 @@ impl Launcher {
             self.track(ui, model::LAUNCHER_ID);
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Automatic checks run every 12 minutes.")
+                RichText::new(t("Automatic checks run every 12 minutes."))
                     .size(12.0)
                     .color(p.muted),
             );
@@ -2781,7 +2787,7 @@ impl Launcher {
                     .add_sized(
                         [(ui.available_width() - 46.0).max(100.0), 34.0],
                         TextEdit::singleline(&mut self.folder_text)
-                            .hint_text("System default")
+                            .hint_text(t("System default"))
                             .margin(vec2(8.0, 8.0)),
                     )
                     .changed()
@@ -2794,7 +2800,7 @@ impl Launcher {
                     if let Err(error) = self.capabilities.require_package_mutation() {
                         self.message(error, true);
                     } else if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Default install folder")
+                        .set_title(t("Default install folder"))
                         .pick_folder()
                     {
                         self.folder_text = path.to_string_lossy().into_owned();
@@ -2803,9 +2809,9 @@ impl Launcher {
                 }
             });
             ui.label(
-                RichText::new(
+                RichText::new(t(
                     "New installs use this folder. Updates stay in their current location.",
-                )
+                ))
                 .size(12.0)
                 .color(p.muted),
             );
@@ -2814,24 +2820,24 @@ impl Launcher {
             ComboBox::from_id_salt("package-format")
                 .width(ui.available_width())
                 .selected_text(if self.state.settings.package_format == "portable" {
-                    "Portable ZIP"
+                    t("Portable ZIP")
                 } else {
-                    "Windows installer (MSI)"
+                    t("Windows installer (MSI)")
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
                         &mut self.state.settings.package_format,
                         "msi".into(),
-                        "Windows installer (MSI)",
+                        t("Windows installer (MSI)"),
                     );
                     ui.selectable_value(
                         &mut self.state.settings.package_format,
                         "portable".into(),
-                        "Portable ZIP",
+                        t("Portable ZIP"),
                     );
                 });
             ui.label(
-                RichText::new("Updates keep the format used by the installed app.")
+                RichText::new(t("Updates keep the format used by the installed app."))
                     .size(12.0)
                     .color(p.muted),
             );
@@ -2857,19 +2863,20 @@ impl Launcher {
                 self.message(e, true);
             }
         });
-        style::section(ui, "Xinghe Launcher updates", |ui| {
-            let label = ui.label("GitHub repository (owner/repository)");
+        style::section(ui, t("Xinghe Launcher updates"), |ui| {
+            let label = ui.label(t("GitHub repository (owner/repository)"));
             ui.add(
                 TextEdit::singleline(&mut self.state.settings.self_update_repo)
                     .desired_width(ui.available_width())
-                    .hint_text("Configure your Xinghe release source"),
+                    .hint_text(t("Configure your Xinghe release source")),
             )
             .labelled_by(label.id);
-            ui.label(RichText::new("Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog.").size(12.0).color(p.muted));
+            ui.label(RichText::new(t("Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog.")).size(12.0).color(p.muted));
             if style::button(ui, t("Check for updates"), 230.0, false).clicked() {
                 if self.state.settings.self_update_repo.trim().is_empty() {
                     self.message(
-                        "Enter the repository that publishes your Xinghe Launcher releases.".into(),
+                        t("Enter the repository that publishes your Xinghe Launcher releases.")
+                            .into(),
                         false,
                     );
                 } else {
@@ -2886,7 +2893,7 @@ impl Launcher {
                 && let Some(tag) = rollback_tag
             {
                 ui.add_space(6.0);
-                let label = format!("Rollback to {tag}");
+                let label = format!("{} {tag}", t("Rollback to"));
                 if ui
                     .add_sized(
                         [230.0, style::CONTROL],
@@ -4363,6 +4370,44 @@ mod tests {
     }
 
     #[test]
+    fn settings_header_paints_the_approved_brand_logo() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.dialog = Some(Dialog::Settings);
+
+        let output = render_settings_dialog(&mut launcher, &ctx);
+        let logo_id = ctx
+            .tex_manager()
+            .read()
+            .allocated()
+            .find(|(_, meta)| meta.name == "xinghe-logo-blue")
+            .map(|(&id, _)| id)
+            .expect("Settings must load the approved brand logo");
+        assert!(
+            output.shapes.iter().any(|clipped| matches!(
+                &clipped.shape,
+                Shape::Mesh(mesh) if mesh.texture_id == logo_id
+            )),
+            "Settings header must paint the approved brand logo instead of a generic glyph"
+        );
+    }
+
+    #[test]
+    fn vietnamese_settings_renders_translated_labels() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.language = "vi".into();
+        launcher.language = "vi".into();
+        launcher.dialog = Some(Dialog::Settings);
+
+        let output = render_settings_dialog(&mut launcher, &ctx);
+        for label in ["Cài đặt", "Ngôn ngữ", "Chẩn đoán", "Cập nhật"] {
+            assert!(
+                has_rendered_text(&output, label),
+                "Vietnamese Settings is missing {label}"
+            );
+        }
+    }
+
+    #[test]
     fn settings_copy_diagnostics_respects_external_action_capabilities() {
         let (mut launcher, ctx, temp) = header_fixture("dark");
         launcher.capabilities = Capabilities::diagnostic();
@@ -4406,7 +4451,7 @@ mod tests {
             last_error: Some("log write failed: disk full".to_owned()),
         };
 
-        let rendered = diagnostics_status_text(&status);
+        let rendered = diagnostics_status_text(&status, "en");
         assert!(
             rendered.contains("Logging error"),
             "runtime logger failure rendered without an error label: {rendered}"
@@ -4418,6 +4463,10 @@ mod tests {
         assert!(
             !rendered.contains("Logging active"),
             "runtime logger failure rendered as active: {rendered}"
+        );
+        assert_eq!(
+            diagnostics_status_text(&status, "vi"),
+            "Lỗi ghi log: log write failed: disk full"
         );
     }
 

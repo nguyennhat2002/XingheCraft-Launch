@@ -1,6 +1,7 @@
 pub const LANGUAGES: &[(&str, &str)] = &[
     ("auto", "Auto"),
     ("en", "English"),
+    ("vi", "Tiếng Việt"),
     ("zh-CN", "简体中文"),
     ("ru", "Русский"),
     ("de", "Deutsch"),
@@ -49,6 +50,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
         "ja" => 7,
         "cs" => 8,
         "hu" => 9,
+        "vi" => 10,
         _ => return key,
     };
     let words = match key {
@@ -63,10 +65,20 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "設定",
             "Nastavení",
             "Beállítások",
+            "Cài đặt",
         ],
         "Language" => [
-            "语言", "Язык", "Sprache", "Langue", "Idioma", "Język", "Idioma", "言語", "Jazyk",
+            "语言",
+            "Язык",
+            "Sprache",
+            "Langue",
+            "Idioma",
+            "Język",
+            "Idioma",
+            "言語",
+            "Jazyk",
             "Nyelv",
+            "Ngôn ngữ",
         ],
         "Updates" => [
             "更新",
@@ -79,6 +91,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "更新",
             "Aktualizace",
             "Frissítések",
+            "Cập nhật",
         ],
         "Appearance" => [
             "外观",
@@ -91,6 +104,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "外観",
             "Vzhled",
             "Megjelenés",
+            "Giao diện",
         ],
         "Match system" => [
             "跟随系统",
@@ -103,6 +117,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "システム",
             "Podle systému",
             "Rendszer",
+            "Theo hệ thống",
         ],
         "Light" => [
             "浅色",
@@ -115,6 +130,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "ライト",
             "Světlý",
             "Világos",
+            "Sáng",
         ],
         "Dark" => [
             "深色",
@@ -127,6 +143,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "ダーク",
             "Tmavý",
             "Sötét",
+            "Tối",
         ],
         "Open" => [
             "打开",
@@ -139,6 +156,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "開く",
             "Otevřít",
             "Megnyitás",
+            "Mở",
         ],
         "Install" => [
             "安装",
@@ -151,6 +169,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "インストール",
             "Instalovat",
             "Telepítés",
+            "Cài đặt",
         ],
         "Update" => [
             "更新",
@@ -163,6 +182,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "更新",
             "Aktualizovat",
             "Frissítés",
+            "Cập nhật",
         ],
         "Update all" => [
             "全部更新",
@@ -175,6 +195,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "すべて更新",
             "Aktualizovat vše",
             "Összes frissítése",
+            "Cập nhật tất cả",
         ],
         "Search apps" => [
             "搜索应用",
@@ -187,6 +208,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "アプリを検索",
             "Hledat aplikace",
             "Alkalmazáskeresés",
+            "Tìm ứng dụng",
         ],
         "Sort" => [
             "排序",
@@ -199,6 +221,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "並べ替え",
             "Řazení",
             "Rendezés",
+            "Sắp xếp",
         ],
         "Name (A–Z)" => [
             "名称（A–Z）",
@@ -211,6 +234,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "名前（A–Z）",
             "Název (A–Z)",
             "Név (A–Z)",
+            "Tên (A–Z)",
         ],
         "Name (Z–A)" => [
             "名称（Z–A）",
@@ -223,6 +247,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "名前（Z–A）",
             "Název (Z–A)",
             "Név (Z–A)",
+            "Tên (Z–A)",
         ],
         "Frequently used" => [
             "常用应用",
@@ -235,6 +260,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "よく使う順",
             "Často používané",
             "Gyakran használt",
+            "Dùng thường xuyên",
         ],
         "Recently released" => [
             "最近发布",
@@ -247,6 +273,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "リリース順",
             "Nejnovější vydání",
             "Legújabb kiadások",
+            "Mới phát hành",
         ],
         "Status" => [
             "状态",
@@ -259,6 +286,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "状態",
             "Stav",
             "Állapot",
+            "Trạng thái",
         ],
         "Hidden apps" => [
             "已隐藏应用",
@@ -271,6 +299,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "非表示のアプリ",
             "Skryté aplikace",
             "Rejtett alkalmazások",
+            "Ứng dụng đã ẩn",
         ],
         "All apps" => [
             "全部应用",
@@ -283,6 +312,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "すべてのアプリ",
             "Všechny aplikace",
             "Összes alkalmazás",
+            "Tất cả ứng dụng",
         ],
         "Check for updates" => [
             "检查更新",
@@ -295,6 +325,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "更新を確認",
             "Hledat aktualizace",
             "Frissítések keresése",
+            "Kiểm tra cập nhật",
         ],
         "Automatically" => [
             "自动",
@@ -307,6 +338,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "自動",
             "Automaticky",
             "Automatikusan",
+            "Tự động",
         ],
         "Only when I ask" => [
             "仅手动检查",
@@ -319,6 +351,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "手動のみ",
             "Pouze ručně",
             "Csak kézzel",
+            "Chỉ khi tôi yêu cầu",
         ],
         "Automatic installation" => [
             "自动下载并安装更新",
@@ -331,6 +364,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "更新を自動インストール",
             "Automaticky instalovat",
             "Automatikus telepítés",
+            "Tự động cài đặt",
         ],
         "Update notifications" => [
             "有更新时通知我",
@@ -343,6 +377,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "更新通知",
             "Oznámení aktualizací",
             "Frissítési értesítések",
+            "Thông báo cập nhật",
         ],
         "Include pre-releases" => [
             "包含预发布版本",
@@ -355,6 +390,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "プレリリースを含める",
             "Zahrnout předběžné verze",
             "Előzetes kiadások",
+            "Gồm bản thử nghiệm",
         ],
         "Default install folder" => [
             "默认安装文件夹",
@@ -367,6 +403,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "既定のインストール先",
             "Instalační složka",
             "Telepítési mappa",
+            "Thư mục cài đặt mặc định",
         ],
         "Installing on Windows" => [
             "Windows 安装方式",
@@ -379,6 +416,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "Windows へのインストール",
             "Instalace ve Windows",
             "Telepítés Windowsra",
+            "Cài đặt trên Windows",
         ],
         "Running in the background" => [
             "后台运行",
@@ -391,6 +429,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "バックグラウンド実行",
             "Běh na pozadí",
             "Háttérben futtatás",
+            "Chạy nền",
         ],
         "Close to tray" => [
             "关闭窗口后保留在托盘",
@@ -403,6 +442,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "閉じるとトレイに格納",
             "Zavírat do oznamovací oblasti",
             "Bezárás a tálcára",
+            "Thu nhỏ xuống khay hệ thống",
         ],
         "Start at login" => [
             "登录时启动",
@@ -415,6 +455,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "ログイン時に起動",
             "Spustit při přihlášení",
             "Indítás bejelentkezéskor",
+            "Khởi động khi đăng nhập",
         ],
         "Hide community apps" => [
             "隐藏社区应用",
@@ -427,6 +468,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "コミュニティアプリを非表示",
             "Skrýt komunitní aplikace",
             "Közösségi alkalmazások elrejtése",
+            "Ẩn ứng dụng cộng đồng",
         ],
         "Community" => [
             "社区",
@@ -439,6 +481,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "コミュニティ",
             "Komunita",
             "Közösség",
+            "Cộng đồng",
         ],
         "Done" => [
             "完成",
@@ -451,6 +494,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "完了",
             "Hotovo",
             "Kész",
+            "Xong",
         ],
         "Cancel" => [
             "取消",
@@ -463,6 +507,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "キャンセル",
             "Zrušit",
             "Mégse",
+            "Hủy",
         ],
         "Pause" => [
             "暂停",
@@ -475,6 +520,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "一時停止",
             "Pozastavit",
             "Szünet",
+            "Tạm dừng",
         ],
         "Resume" => [
             "继续",
@@ -487,6 +533,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "再開",
             "Pokračovat",
             "Folytatás",
+            "Tiếp tục",
         ],
         "Remove" => [
             "卸载",
@@ -499,6 +546,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "削除",
             "Odinstalovat",
             "Eltávolítás",
+            "Gỡ bỏ",
         ],
         "Hide" => [
             "隐藏",
@@ -511,6 +559,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "非表示",
             "Skrýt",
             "Elrejtés",
+            "Ẩn",
         ],
         "Unhide" => [
             "取消隐藏",
@@ -523,6 +572,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "表示",
             "Zobrazit",
             "Megjelenítés",
+            "Hiện",
         ],
         "Details" => [
             "详情",
@@ -535,6 +585,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "詳細",
             "Podrobnosti",
             "Részletek",
+            "Chi tiết",
         ],
         "Release history" => [
             "发布历史",
@@ -547,6 +598,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "リリース履歴",
             "Historie vydání",
             "Kiadási előzmények",
+            "Lịch sử phát hành",
         ],
         "Release notes" => [
             "更新说明",
@@ -559,6 +611,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "リリースノート",
             "Poznámky k vydání",
             "Kiadási megjegyzések",
+            "Ghi chú phát hành",
         ],
         "Version track" => [
             "版本通道",
@@ -571,6 +624,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "バージョンチャンネル",
             "Kanál verzí",
             "Verziócsatorna",
+            "Kênh phiên bản",
         ],
         "Stable" => [
             "稳定版",
@@ -583,6 +637,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "安定版",
             "Stabilní",
             "Stabil",
+            "Ổn định",
         ],
         "Nightly" => [
             "开发版",
@@ -595,6 +650,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "開発版",
             "Vývojová",
             "Fejlesztői",
+            "Thử nghiệm",
         ],
         "Pinned" => [
             "固定版本",
@@ -607,6 +663,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "固定",
             "Připnutá",
             "Rögzített",
+            "Đã ghim",
         ],
         "Installed" => [
             "已安装",
@@ -619,6 +676,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "インストール済み",
             "Nainstalováno",
             "Telepítve",
+            "Đã cài",
         ],
         "Latest" => [
             "最新版本",
@@ -631,6 +689,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "最新",
             "Nejnovější",
             "Legújabb",
+            "Mới nhất",
         ],
         "Not installed" => [
             "未安装",
@@ -643,6 +702,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "未インストール",
             "Nenainstalováno",
             "Nincs telepítve",
+            "Chưa cài",
         ],
         "Last updated" => [
             "最近更新",
@@ -655,6 +715,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "最終更新",
             "Poslední aktualizace",
             "Utolsó frissítés",
+            "Cập nhật lần cuối",
         ],
         "Checking for updates" => [
             "正在检查更新",
@@ -667,6 +728,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "更新を確認中",
             "Hledání aktualizací",
             "Frissítések keresése",
+            "Đang kiểm tra cập nhật",
         ],
         "No apps configured" => [
             "尚未配置应用",
@@ -679,6 +741,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "アプリが未設定です",
             "Nejsou nastaveny žádné aplikace",
             "Nincsenek beállított alkalmazások",
+            "Chưa cấu hình ứng dụng",
         ],
         "Apps you publish will appear here." => [
             "您发布的应用将显示在这里。",
@@ -691,6 +754,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "公開したアプリがここに表示されます。",
             "Vámi publikované aplikace se zobrazí zde.",
             "Az Ön által közzétett alkalmazások itt jelennek meg.",
+            "Các ứng dụng bạn phát hành sẽ xuất hiện ở đây.",
         ],
         "No matching apps" => [
             "没有匹配的应用",
@@ -703,6 +767,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "該当するアプリはありません",
             "Žádné odpovídající aplikace",
             "Nincs találat",
+            "Không có ứng dụng phù hợp",
         ],
         "Clear search" => [
             "清除搜索",
@@ -715,6 +780,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "検索をクリア",
             "Vymazat hledání",
             "Keresés törlése",
+            "Xóa tìm kiếm",
         ],
         "Quit launcher" => [
             "退出启动器",
@@ -727,6 +793,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "ランチャーを終了",
             "Ukončit spouštěč",
             "Indító bezárása",
+            "Thoát launcher",
         ],
         "Back" => [
             "返回",
@@ -739,6 +806,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "戻る",
             "Zpět",
             "Vissza",
+            "Quay lại",
         ],
         "Browse" => [
             "浏览",
@@ -751,6 +819,7 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "参照",
             "Procházet",
             "Tallózás",
+            "Duyệt…",
         ],
         "About" => [
             "关于",
@@ -763,8 +832,355 @@ pub fn tr<'a>(lang: &str, key: &'a str) -> &'a str {
             "情報",
             "O aplikaci",
             "Névjegy",
+            "Giới thiệu",
         ],
+        "Diagnostics" => [
+            "Diagnostics",
+            "Diagnostics",
+            "Diagnostics",
+            "Diagnostics",
+            "Diagnostics",
+            "Diagnostics",
+            "Diagnostics",
+            "Diagnostics",
+            "Diagnostics",
+            "Diagnostics",
+            "Chẩn đoán",
+        ],
+        "Copy diagnostics" => [
+            "Copy diagnostics",
+            "Copy diagnostics",
+            "Copy diagnostics",
+            "Copy diagnostics",
+            "Copy diagnostics",
+            "Copy diagnostics",
+            "Copy diagnostics",
+            "Copy diagnostics",
+            "Copy diagnostics",
+            "Copy diagnostics",
+            "Sao chép chẩn đoán",
+        ],
+        "Open log folder" => [
+            "Open log folder",
+            "Open log folder",
+            "Open log folder",
+            "Open log folder",
+            "Open log folder",
+            "Open log folder",
+            "Open log folder",
+            "Open log folder",
+            "Open log folder",
+            "Open log folder",
+            "Mở thư mục log",
+        ],
+        "System default" => [
+            "System default",
+            "System default",
+            "System default",
+            "System default",
+            "System default",
+            "System default",
+            "System default",
+            "System default",
+            "System default",
+            "System default",
+            "Mặc định hệ thống",
+        ],
+        "New installs use this folder. Updates stay in their current location." => [
+            "New installs use this folder. Updates stay in their current location.",
+            "New installs use this folder. Updates stay in their current location.",
+            "New installs use this folder. Updates stay in their current location.",
+            "New installs use this folder. Updates stay in their current location.",
+            "New installs use this folder. Updates stay in their current location.",
+            "New installs use this folder. Updates stay in their current location.",
+            "New installs use this folder. Updates stay in their current location.",
+            "New installs use this folder. Updates stay in their current location.",
+            "New installs use this folder. Updates stay in their current location.",
+            "New installs use this folder. Updates stay in their current location.",
+            "Bản cài mới dùng thư mục này. Bản cập nhật giữ nguyên vị trí hiện tại.",
+        ],
+        "Portable ZIP" => [
+            "Portable ZIP",
+            "Portable ZIP",
+            "Portable ZIP",
+            "Portable ZIP",
+            "Portable ZIP",
+            "Portable ZIP",
+            "Portable ZIP",
+            "Portable ZIP",
+            "Portable ZIP",
+            "Portable ZIP",
+            "ZIP di động",
+        ],
+        "Windows installer (MSI)" => [
+            "Windows installer (MSI)",
+            "Windows installer (MSI)",
+            "Windows installer (MSI)",
+            "Windows installer (MSI)",
+            "Windows installer (MSI)",
+            "Windows installer (MSI)",
+            "Windows installer (MSI)",
+            "Windows installer (MSI)",
+            "Windows installer (MSI)",
+            "Windows installer (MSI)",
+            "Bộ cài Windows (MSI)",
+        ],
+        "Updates keep the format used by the installed app." => [
+            "Updates keep the format used by the installed app.",
+            "Updates keep the format used by the installed app.",
+            "Updates keep the format used by the installed app.",
+            "Updates keep the format used by the installed app.",
+            "Updates keep the format used by the installed app.",
+            "Updates keep the format used by the installed app.",
+            "Updates keep the format used by the installed app.",
+            "Updates keep the format used by the installed app.",
+            "Updates keep the format used by the installed app.",
+            "Updates keep the format used by the installed app.",
+            "Cập nhật giữ định dạng của ứng dụng đã cài.",
+        ],
+        "Xinghe Launcher updates" => [
+            "Xinghe Launcher updates",
+            "Xinghe Launcher updates",
+            "Xinghe Launcher updates",
+            "Xinghe Launcher updates",
+            "Xinghe Launcher updates",
+            "Xinghe Launcher updates",
+            "Xinghe Launcher updates",
+            "Xinghe Launcher updates",
+            "Xinghe Launcher updates",
+            "Xinghe Launcher updates",
+            "Cập nhật Xinghe Launcher",
+        ],
+        "GitHub repository (owner/repository)" => [
+            "GitHub repository (owner/repository)",
+            "GitHub repository (owner/repository)",
+            "GitHub repository (owner/repository)",
+            "GitHub repository (owner/repository)",
+            "GitHub repository (owner/repository)",
+            "GitHub repository (owner/repository)",
+            "GitHub repository (owner/repository)",
+            "GitHub repository (owner/repository)",
+            "GitHub repository (owner/repository)",
+            "GitHub repository (owner/repository)",
+            "Kho GitHub (chủ sở hữu/kho)",
+        ],
+        "Configure your Xinghe release source" => [
+            "Configure your Xinghe release source",
+            "Configure your Xinghe release source",
+            "Configure your Xinghe release source",
+            "Configure your Xinghe release source",
+            "Configure your Xinghe release source",
+            "Configure your Xinghe release source",
+            "Configure your Xinghe release source",
+            "Configure your Xinghe release source",
+            "Configure your Xinghe release source",
+            "Configure your Xinghe release source",
+            "Cấu hình nguồn phát hành Xinghe",
+        ],
+        "Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog." => {
+            [
+                "Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog.",
+                "Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog.",
+                "Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog.",
+                "Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog.",
+                "Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog.",
+                "Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog.",
+                "Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog.",
+                "Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog.",
+                "Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog.",
+                "Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog.",
+                "Đặt mục này sau khi phát hành bản dựng Xinghe Launcher. Cập nhật ứng dụng dùng các kho được cấu hình trong danh mục.",
+            ]
+        }
+        "Automatic checks run every 12 minutes." => [
+            "Automatic checks run every 12 minutes.",
+            "Automatic checks run every 12 minutes.",
+            "Automatic checks run every 12 minutes.",
+            "Automatic checks run every 12 minutes.",
+            "Automatic checks run every 12 minutes.",
+            "Automatic checks run every 12 minutes.",
+            "Automatic checks run every 12 minutes.",
+            "Automatic checks run every 12 minutes.",
+            "Automatic checks run every 12 minutes.",
+            "Automatic checks run every 12 minutes.",
+            "Tự động kiểm tra mỗi 12 phút.",
+        ],
+        "Rollback to" => [
+            "Rollback to",
+            "Rollback to",
+            "Rollback to",
+            "Rollback to",
+            "Rollback to",
+            "Rollback to",
+            "Rollback to",
+            "Rollback to",
+            "Rollback to",
+            "Rollback to",
+            "Quay về phiên bản",
+        ],
+        "Enter the repository that publishes your Xinghe Launcher releases." => [
+            "Enter the repository that publishes your Xinghe Launcher releases.",
+            "Enter the repository that publishes your Xinghe Launcher releases.",
+            "Enter the repository that publishes your Xinghe Launcher releases.",
+            "Enter the repository that publishes your Xinghe Launcher releases.",
+            "Enter the repository that publishes your Xinghe Launcher releases.",
+            "Enter the repository that publishes your Xinghe Launcher releases.",
+            "Enter the repository that publishes your Xinghe Launcher releases.",
+            "Enter the repository that publishes your Xinghe Launcher releases.",
+            "Enter the repository that publishes your Xinghe Launcher releases.",
+            "Enter the repository that publishes your Xinghe Launcher releases.",
+            "Hãy nhập kho phát hành Xinghe Launcher.",
+        ],
+        "Logging active" => [
+            "Logging active",
+            "Logging active",
+            "Logging active",
+            "Logging active",
+            "Logging active",
+            "Logging active",
+            "Logging active",
+            "Logging active",
+            "Logging active",
+            "Logging active",
+            "Đang ghi log",
+        ],
+        "Logging unavailable" => [
+            "Logging unavailable",
+            "Logging unavailable",
+            "Logging unavailable",
+            "Logging unavailable",
+            "Logging unavailable",
+            "Logging unavailable",
+            "Logging unavailable",
+            "Logging unavailable",
+            "Logging unavailable",
+            "Logging unavailable",
+            "Không ghi được log",
+        ],
+        "Logging error" => [
+            "Logging error",
+            "Logging error",
+            "Logging error",
+            "Logging error",
+            "Logging error",
+            "Logging error",
+            "Logging error",
+            "Logging error",
+            "Logging error",
+            "Logging error",
+            "Lỗi ghi log",
+        ],
+
         _ => return key,
     };
     words[index]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEYS: &[&str] = &[
+        "Settings",
+        "Language",
+        "Updates",
+        "Appearance",
+        "Match system",
+        "Light",
+        "Dark",
+        "Open",
+        "Install",
+        "Update",
+        "Update all",
+        "Search apps",
+        "Sort",
+        "Name (A–Z)",
+        "Name (Z–A)",
+        "Frequently used",
+        "Recently released",
+        "Status",
+        "Hidden apps",
+        "All apps",
+        "Check for updates",
+        "Automatically",
+        "Only when I ask",
+        "Automatic installation",
+        "Update notifications",
+        "Include pre-releases",
+        "Default install folder",
+        "Installing on Windows",
+        "Running in the background",
+        "Close to tray",
+        "Start at login",
+        "Hide community apps",
+        "Community",
+        "Done",
+        "Cancel",
+        "Pause",
+        "Resume",
+        "Remove",
+        "Hide",
+        "Unhide",
+        "Details",
+        "Release history",
+        "Release notes",
+        "Version track",
+        "Stable",
+        "Nightly",
+        "Pinned",
+        "Installed",
+        "Latest",
+        "Not installed",
+        "Last updated",
+        "Checking for updates",
+        "No apps configured",
+        "Apps you publish will appear here.",
+        "No matching apps",
+        "Clear search",
+        "Quit launcher",
+        "Back",
+        "Browse",
+        "About",
+        "Diagnostics",
+        "Copy diagnostics",
+        "Open log folder",
+        "System default",
+        "New installs use this folder. Updates stay in their current location.",
+        "Portable ZIP",
+        "Windows installer (MSI)",
+        "Updates keep the format used by the installed app.",
+        "Xinghe Launcher updates",
+        "GitHub repository (owner/repository)",
+        "Configure your Xinghe release source",
+        "Set this after publishing Xinghe Launcher builds. Application updates use the repositories configured in the catalog.",
+        "Automatic checks run every 12 minutes.",
+        "Rollback to",
+        "Enter the repository that publishes your Xinghe Launcher releases.",
+        "Logging active",
+        "Logging unavailable",
+        "Logging error",
+    ];
+
+    #[test]
+    fn vietnamese_is_listed_and_translates_the_core_vocabulary() {
+        assert!(LANGUAGES.contains(&("vi", "Tiếng Việt")));
+        for (key, expected) in [
+            ("Settings", "Cài đặt"),
+            ("Language", "Ngôn ngữ"),
+            ("Diagnostics", "Chẩn đoán"),
+            ("Logging unavailable", "Không ghi được log"),
+            ("No matching apps", "Không có ứng dụng phù hợp"),
+        ] {
+            assert_eq!(tr("vi", key), expected, "missing Vietnamese for {key}");
+        }
+    }
+
+    #[test]
+    fn every_listed_language_resolves_every_key() {
+        for (code, _) in LANGUAGES {
+            for key in KEYS {
+                let _ = tr(code, key);
+            }
+        }
+    }
 }
