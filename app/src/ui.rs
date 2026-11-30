@@ -26,7 +26,7 @@ use xinghe_launcher::{
     model::{self, CatalogApp, Release, State},
 };
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Dialog {
     Settings,
     History(String),
@@ -288,6 +288,7 @@ pub struct Launcher {
     window_minimized: bool,
     page: Option<String>,
     dialog: Option<Dialog>,
+    focus_return: Option<Id>,
     checking: bool,
     checked: Instant,
     check_generation: u64,
@@ -378,6 +379,7 @@ impl Launcher {
             hidden: false,
             page: None,
             dialog: None,
+            focus_return: None,
             checking: false,
             checked: Instant::now(),
             check_generation: 0,
@@ -1882,6 +1884,9 @@ impl Launcher {
                 format!("{} {}", a.name, self.t("Release history")),
             )
         });
+        if vr.has_focus() {
+            style::focus_ring(ui, version_r);
+        }
         if vr.on_hover_text(self.t("Release history")).clicked() {
             self.open_history(a.id);
         }
@@ -1892,6 +1897,9 @@ impl Launcher {
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Link, true, format!("{} GitHub", a.name))
         });
+        if response.has_focus() {
+            style::focus_ring(ui, github);
+        }
         style::paint_hud(
             ui,
             github.min + vec2(12.0, 14.0),
@@ -1933,6 +1941,9 @@ impl Launcher {
                 format!("{} {}", a.name, self.t("Details")),
             )
         });
+        if response.has_focus() {
+            style::focus_ring(ui, title_r);
+        }
         if response.clicked() {
             self.page = Some(a.id.into());
         }
@@ -2031,6 +2042,12 @@ impl Launcher {
                         self.primary(a.id);
                     }
                     let menu = ui.add_sized([36.0, 34.0], Button::new("…"));
+                    menu.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, true, "More actions")
+                    });
+                    if menu.has_focus() {
+                        style::focus_ring(ui, menu.rect);
+                    }
                     style::glyph(ui.painter(), menu.rect.center(), 14.0, Glyph::More, p.muted);
                     egui::popup_below_widget(
                         ui,
@@ -2454,7 +2471,7 @@ impl Launcher {
             .unwrap_or_else(|| "stable".into());
         let old = track.clone();
         let lang = self.language.clone();
-        ComboBox::from_id_salt(("track", id))
+        let combo = ComboBox::from_id_salt(("track", id))
             .width(ui.available_width())
             .selected_text(i18n::tr(
                 &lang,
@@ -2473,6 +2490,9 @@ impl Launcher {
                     ui.selectable_value(&mut track, v.into(), i18n::tr(&lang, l));
                 }
             });
+        if combo.response.has_focus() {
+            style::focus_ring(ui, combo.response.rect);
+        }
         self.state.settings.tracks.insert(id.into(), track.clone());
         if track == "pinned" {
             let label = ui.label("Release tag");
@@ -2548,28 +2568,31 @@ impl Launcher {
                         );
                         ui.add_space(20.0);
                         ui.horizontal(|ui| {
-                            if ui
-                                .add_sized([110.0, style::CONTROL], Button::new(self.t("Cancel")))
-                                .clicked()
-                            {
+                            let cancel = ui
+                                .add_sized([110.0, style::CONTROL], Button::new(self.t("Cancel")));
+                            if cancel.has_focus() {
+                                style::focus_ring(ui, cancel.rect);
+                            }
+                            if cancel.clicked() {
                                 self.dialog = None;
                             }
                             let can_prepare =
                                 self.self_update
                                     .can_prepare(updater::UpdateIntent::Rollback);
-                            if ui
-                                .add_enabled(can_prepare, |ui: &mut Ui| {
-                                    ui.add_sized(
-                                        [180.0, style::CONTROL],
-                                        Button::new(
-                                            RichText::new("Confirm rollback").color(p.on_inverted),
-                                        )
-                                        .fill(p.blue)
-                                        .corner_radius(CornerRadius::same(10)),
+                            let confirm = ui.add_enabled(can_prepare, |ui: &mut Ui| {
+                                ui.add_sized(
+                                    [180.0, style::CONTROL],
+                                    Button::new(
+                                        RichText::new("Confirm rollback").color(p.on_inverted),
                                     )
-                                })
-                                .clicked()
-                            {
+                                    .fill(p.blue)
+                                    .corner_radius(CornerRadius::same(10)),
+                                )
+                            });
+                            if confirm.has_focus() {
+                                style::focus_ring(ui, confirm.rect);
+                            }
+                            if confirm.clicked() {
                                 match self.self_update.prepare(
                                     &self.state.settings.self_update_repo,
                                     &self.data,
@@ -2611,7 +2634,10 @@ impl Launcher {
                 }
             }
         });
-        if modal.should_close() {
+        if self.dialog.as_ref() == Some(&dialog) && modal.should_close() {
+            if matches!(dialog, Dialog::Settings) {
+                self.save_now();
+            }
             self.dialog = None;
         }
     }
@@ -2677,7 +2703,7 @@ impl Launcher {
         let t = |k| i18n::tr(&lang, k);
         let p = Palette::get(ui.ctx());
         style::section(ui, t("Language"), |ui| {
-            ComboBox::from_id_salt("language")
+            let combo = ComboBox::from_id_salt("language")
                 .width(ui.available_width())
                 .selected_text(
                     i18n::LANGUAGES
@@ -2694,6 +2720,9 @@ impl Launcher {
                         );
                     }
                 });
+            if combo.response.has_focus() {
+                style::focus_ring(ui, combo.response.rect);
+            }
         });
         style::section(ui, t("Diagnostics"), |ui| {
             let status = diagnostics::status();
@@ -2709,7 +2738,7 @@ impl Launcher {
         });
         style::section(ui, t("Updates"), |ui| {
             ui.label(t("Check for updates"));
-            ComboBox::from_id_salt("check-schedule")
+            let schedule = ComboBox::from_id_salt("check-schedule")
                 .width(ui.available_width())
                 .selected_text(t(if self.state.settings.automatic_checks {
                     "Automatically"
@@ -2728,27 +2757,34 @@ impl Launcher {
                         t("Only when I ask"),
                     );
                 });
-            if ui
-                .checkbox(
-                    &mut self.state.settings.auto_install,
-                    t("Automatic installation"),
-                )
-                .changed()
-                && self.state.settings.auto_install
-            {
+            if schedule.response.has_focus() {
+                style::focus_ring(ui, schedule.response.rect);
+            }
+            let auto_install = ui.checkbox(
+                &mut self.state.settings.auto_install,
+                t("Automatic installation"),
+            );
+            if auto_install.has_focus() {
+                style::focus_ring(ui, auto_install.rect);
+            }
+            if auto_install.changed() && self.state.settings.auto_install {
                 self.update_all();
             }
-            ui.checkbox(
+            let notifications = ui.checkbox(
                 &mut self.state.settings.notifications,
                 t("Update notifications"),
             );
-            if ui
-                .checkbox(
-                    &mut self.state.settings.prereleases,
-                    t("Include pre-releases"),
-                )
-                .changed()
-            {
+            if notifications.has_focus() {
+                style::focus_ring(ui, notifications.rect);
+            }
+            let prereleases = ui.checkbox(
+                &mut self.state.settings.prereleases,
+                t("Include pre-releases"),
+            );
+            if prereleases.has_focus() {
+                style::focus_ring(ui, prereleases.rect);
+            }
+            if prereleases.changed() {
                 self.check();
             }
             ui.add_space(8.0);
@@ -2768,13 +2804,20 @@ impl Launcher {
                     ("light", "Light"),
                     ("dark", "Dark"),
                 ] {
-                    ui.selectable_value(&mut self.state.settings.theme, id.into(), t(key));
+                    let theme =
+                        ui.selectable_value(&mut self.state.settings.theme, id.into(), t(key));
+                    if theme.has_focus() {
+                        style::focus_ring(ui, theme.rect);
+                    }
                 }
             });
-            ui.checkbox(
+            let hide_community = ui.checkbox(
                 &mut self.state.settings.hide_community,
                 t("Hide community apps"),
             );
+            if hide_community.has_focus() {
+                style::focus_ring(ui, hide_community.rect);
+            }
         });
     }
     fn settings_right(&mut self, ui: &mut Ui) {
@@ -2817,7 +2860,7 @@ impl Launcher {
             );
         });
         style::section(ui, t("Installing on Windows"), |ui| {
-            ComboBox::from_id_salt("package-format")
+            let format = ComboBox::from_id_salt("package-format")
                 .width(ui.available_width())
                 .selected_text(if self.state.settings.package_format == "portable" {
                     t("Portable ZIP")
@@ -2836,6 +2879,9 @@ impl Launcher {
                         t("Portable ZIP"),
                     );
                 });
+            if format.response.has_focus() {
+                style::focus_ring(ui, format.response.rect);
+            }
             ui.label(
                 RichText::new(t("Updates keep the format used by the installed app."))
                     .size(12.0)
@@ -2843,17 +2889,22 @@ impl Launcher {
             );
         });
         style::section(ui, t("Running in the background"), |ui| {
-            ui.add_enabled(
+            let tray = ui.add_enabled(
                 self.desktop.is_some() || self.options.screenshot.is_some(),
                 Checkbox::new(&mut self.state.settings.close_to_tray, t("Close to tray")),
             );
+            if tray.has_focus() {
+                style::focus_ring(ui, tray.rect);
+            }
             let old = self.state.settings.start_at_login;
-            if ui
-                .add_enabled(
-                    self.capabilities.allows_package_mutation(),
-                    Checkbox::new(&mut self.state.settings.start_at_login, t("Start at login")),
-                )
-                .changed()
+            let login = ui.add_enabled(
+                self.capabilities.allows_package_mutation(),
+                Checkbox::new(&mut self.state.settings.start_at_login, t("Start at login")),
+            );
+            if login.has_focus() {
+                style::focus_ring(ui, login.rect);
+            }
+            if login.changed()
                 && let Err(e) = desktop::set_start_at_login(
                     self.state.settings.start_at_login,
                     self.capabilities,
@@ -3220,6 +3271,8 @@ fn discovery_recovery_message(recovery: &[backend::RecoveryNotice]) -> Option<(S
 
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let dialog_before = self.dialog.is_some();
+        let focus_before = ctx.memory(|m| m.focused());
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         if minimized != self.window_minimized {
             self.window_minimized = minimized;
@@ -3294,6 +3347,15 @@ impl eframe::App for Launcher {
             self.smoke(ctx);
         }
         self.capture(ctx);
+        let dialog_after = self.dialog.is_some();
+        if dialog_after && !dialog_before {
+            self.focus_return = focus_before;
+        } else if !dialog_after
+            && dialog_before
+            && let Some(id) = self.focus_return.take()
+        {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
         if let Some(delay) = self.next_repaint_delay(minimized) {
             ctx.request_repaint_after(delay);
         }
@@ -3525,6 +3587,7 @@ mod tests {
             window_minimized: false,
             page: None,
             dialog: None,
+            focus_return: None,
             checking: false,
             checked: Instant::now(),
             check_generation: 0,
@@ -4404,6 +4467,144 @@ mod tests {
                 has_rendered_text(&output, label),
                 "Vietnamese Settings is missing {label}"
             );
+        }
+    }
+
+    fn press(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    struct ButtonProbe {
+        focused: bool,
+        clicked: bool,
+        output: FullOutput,
+    }
+
+    fn button_frame(ctx: &Context, events: Vec<egui::Event>) -> ButtonProbe {
+        let mut focused = false;
+        let mut clicked = false;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0))),
+            events,
+            ..RawInput::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = style::button(ui, "Play", 120.0, true);
+                focused = response.has_focus();
+                clicked = response.clicked();
+            });
+        });
+        ButtonProbe {
+            focused,
+            clicked,
+            output,
+        }
+    }
+
+    fn standalone_context() -> Context {
+        let ctx = Context::default();
+        style::install_fonts(&ctx);
+        style::apply(&ctx, "dark");
+        ctx
+    }
+
+    #[test]
+    fn tab_focuses_the_custom_button_and_enter_activates_it() {
+        let ctx = standalone_context();
+        assert!(!button_frame(&ctx, Vec::new()).focused);
+        assert!(
+            button_frame(&ctx, vec![press(Key::Tab)]).focused,
+            "Tab must move keyboard focus to the custom button"
+        );
+        assert!(
+            button_frame(&ctx, vec![press(Key::Enter)]).clicked,
+            "Enter must activate the focused custom button"
+        );
+        assert!(
+            button_frame(&ctx, vec![press(Key::Space)]).clicked,
+            "Space must activate the focused custom button"
+        );
+    }
+
+    #[test]
+    fn focused_custom_button_paints_an_accent_focus_ring() {
+        let ctx = standalone_context();
+        let _ = button_frame(&ctx, Vec::new());
+        let focused = button_frame(&ctx, vec![press(Key::Tab)]);
+        let accent = Palette::get(&ctx).accent;
+        assert!(
+            focused.output.shapes.iter().any(|clipped| matches!(
+                &clipped.shape,
+                Shape::Rect(rect) if rect.stroke.width == 2.0 && rect.stroke.color == accent
+            )),
+            "a keyboard-focused button must paint the 2px accent focus ring"
+        );
+    }
+
+    #[test]
+    fn escape_closes_the_settings_dialog_and_saves() {
+        let (mut launcher, ctx, temp) = header_fixture("dark");
+        launcher.dialog = Some(Dialog::Settings);
+        let _ = render_settings_dialog(&mut launcher, &ctx);
+
+        let mut input = settings_input();
+        input.events.push(press(Key::Escape));
+        let _ = ctx.run(input, |ctx| launcher.dialogs(ctx));
+
+        assert!(launcher.dialog.is_none(), "Escape must close Settings");
+        assert!(
+            temp.path().join("state.json").exists(),
+            "closing Settings with Escape must save state"
+        );
+    }
+
+    #[test]
+    fn settings_layout_fits_at_common_windows_scaling() {
+        for scale in [1.25_f32, 1.5, 2.0] {
+            let (mut launcher, ctx, _temp) = header_fixture("dark");
+            ctx.set_pixels_per_point(scale);
+            launcher.dialog = Some(Dialog::Settings);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0 / scale, 800.0 / scale));
+            let input = RawInput {
+                screen_rect: Some(screen),
+                ..RawInput::default()
+            };
+            let _ = ctx.run(input.clone(), |ctx| launcher.dialogs(ctx));
+            let _ = ctx.run(input.clone(), |ctx| launcher.dialogs(ctx));
+            let output = ctx.run(input, |ctx| launcher.dialogs(ctx));
+            let texts: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                has_rendered_text(&output, "Settings"),
+                "Settings title is missing at {scale}x scaling; rendered: {texts:?}"
+            );
+            assert!(
+                has_rendered_text(&output, "DONE"),
+                "Settings footer is missing at {scale}x scaling"
+            );
+            for clipped in &output.shapes {
+                if let Shape::Text(text) = &clipped.shape {
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(
+                        rect.right() <= screen.right() + 1.0
+                            && rect.bottom() <= screen.bottom() + 1.0,
+                        "text left the window at {scale}x scaling: {rect:?}"
+                    );
+                }
+            }
         }
     }
 

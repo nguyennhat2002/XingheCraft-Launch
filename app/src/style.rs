@@ -533,16 +533,30 @@ fn primary_button_stroke(p: Palette, focused: bool, pressed: bool) -> Stroke {
     }
 }
 
+pub fn focus_ring(ui: &Ui, rect: Rect) {
+    let p = Palette::get(ui.ctx());
+    ui.painter().rect_stroke(
+        rect.expand(2.0),
+        CornerRadius::same(12),
+        Stroke::new(2.0_f32, p.accent),
+        StrokeKind::Outside,
+    );
+}
+
 pub fn button(ui: &mut Ui, text: &str, width: f32, primary: bool) -> Response {
     let p = Palette::get(ui.ctx());
     if !primary {
-        return ui.add_sized(
+        let response = ui.add_sized(
             [width, CONTROL],
             Button::new(hud(text, p.text, true))
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0_f32, p.strong))
                 .corner_radius(CornerRadius::same(10)),
         );
+        if response.has_focus() {
+            focus_ring(ui, response.rect);
+        }
+        return response;
     }
     let enabled = ui.is_enabled();
     let response = ui.allocate_response(vec2(width, CONTROL), Sense::click());
@@ -578,6 +592,9 @@ pub fn button(ui: &mut Ui, text: &str, width: f32, primary: bool) -> Response {
         primary_button_stroke(p, focused, pressed),
         StrokeKind::Inside,
     );
+    if focused {
+        focus_ring(ui, response.rect);
+    }
     let mut label_job = hud(text, foreground, true);
     label_job.wrap = egui::text::TextWrapping::truncate_at_width((width - 24.0).max(1.0));
     let galley = ui.fonts(|fonts| fonts.layout_job(label_job));
@@ -619,6 +636,9 @@ pub fn icon_button(ui: &mut Ui, icon: Glyph, label: &str, size: Vec2, active: bo
         )
         .on_hover_text(label);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    if response.has_focus() {
+        focus_ring(ui, response.rect);
+    }
     glyph(
         ui.painter(),
         response.rect.center(),

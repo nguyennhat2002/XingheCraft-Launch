@@ -14,11 +14,11 @@ It creates a Start menu shortcut. Normal and Rollback MSIs use the same fixed Up
 
 The launcher compares a GitHub release tag with the compiled package version.
 
-- Cargo version in this implementation worktree: `0.13.16`
-- Matching release tag: `v0.13.16`
-- MSI ProductVersion: `0.13.16`
+- Cargo version in this implementation worktree: `0.13.17`
+- Matching release tag: `v0.13.17`
+- MSI ProductVersion: `0.13.17`
 
-Keep these values aligned. The release workflow rejects a tag that does not exactly match `app\Cargo.toml`. This document describes the current `0.13.16` release metadata.
+Keep these values aligned. The release workflow rejects a tag that does not exactly match `app\Cargo.toml`. This document describes the current `0.13.17` release metadata.
 
 ## Build both MSI variants
 
@@ -26,11 +26,11 @@ Keep these values aligned. The release workflow rejects a tag that does not exac
 $dist = Join-Path $PWD "dist"
 powershell -ExecutionPolicy Bypass -File app\build-msi.ps1 -Variant Both -OutputDir $dist
 powershell -ExecutionPolicy Bypass -File app\verify-msi.ps1 `
-  -MsiPath (Join-Path $dist "xinghe-launcher-windows-x64-0.13.16.msi") `
-  -ExpectedVersion 0.13.16 -Intent Normal
+  -MsiPath (Join-Path $dist "xinghe-launcher-windows-x64-0.13.17.msi") `
+  -ExpectedVersion 0.13.17 -Intent Normal
 powershell -ExecutionPolicy Bypass -File app\verify-msi.ps1 `
-  -MsiPath (Join-Path $dist "xinghe-launcher-windows-x64-0.13.16-rollback.msi") `
-  -ExpectedVersion 0.13.16 -Intent Rollback
+  -MsiPath (Join-Path $dist "xinghe-launcher-windows-x64-0.13.17-rollback.msi") `
+  -ExpectedVersion 0.13.17 -Intent Rollback
 ```
 
 `build-msi.ps1` resolves relative `-OutputDir` values under `app\`; the commands above pass an absolute repository-root `dist` so every later verification step uses the same paths. It provisions pinned WiX Toolset 3.14.1, verifies the archive SHA-256, builds one release EXE, and links two explicit outputs:
@@ -56,7 +56,7 @@ Build and Smoke cannot publish. Signing is not part of either job.
 
 N-1 is the highest stable semver strictly below the Current Cargo version. The workflow reads all GitHub releases with pagination; API/array order is not authoritative. It excludes drafts, prereleases, malformed tags, leading-zero versions, and prerelease/build-metadata tags, then compares parsed `System.Version` values.
 
-For the `0.13.16` release, N-1 is `v0.13.15`, the first release published through the full gate. The `v0.13.8` through `v0.13.14` tags have no published release because their CI runs failed or were cancelled before a green Publish, so they are not stable release candidates. N-2 is never used as a fallback. The exact N-1 Normal asset is mandatory. If the exact N-1 Rollback asset is absent, the workflow creates a detached worktree at that exact tag and builds only its Rollback MSI. If an exact asset exists but its filename, positive size, canonical URL, or `sha256:` digest metadata is invalid, the run fails closed rather than downloading, rebuilding, or selecting another release.
+For the `0.13.17` release, N-1 is `v0.13.16`. The `v0.13.8` through `v0.13.14` tags have no published release because their CI runs failed or were cancelled before a green Publish, so they are not stable release candidates. N-2 is never used as a fallback. The exact N-1 Normal asset is mandatory. If the exact N-1 Rollback asset is absent, the workflow creates a detached worktree at that exact tag and builds only its Rollback MSI. If an exact asset exists but its filename, positive size, canonical URL, or `sha256:` digest metadata is invalid, the run fails closed rather than downloading, rebuilding, or selecting another release.
 
 Previous asset URLs must be exactly:
 
@@ -86,11 +86,11 @@ Validate the smoke command without file access or machine changes:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File app\smoke-upgrade.ps1 `
-  -CurrentNormalMsi C:\ci\xinghe-launcher-windows-x64-0.13.16.msi `
-  -CurrentRollbackMsi C:\ci\xinghe-launcher-windows-x64-0.13.16-rollback.msi `
+  -CurrentNormalMsi C:\ci\xinghe-launcher-windows-x64-0.13.17.msi `
+  -CurrentRollbackMsi C:\ci\xinghe-launcher-windows-x64-0.13.17-rollback.msi `
   -PreviousNormalMsi C:\ci\xinghe-launcher-windows-x64-0.13.7.msi `
   -PreviousRollbackMsi C:\ci\xinghe-launcher-windows-x64-0.13.7-rollback.msi `
-  -ExpectedCurrentVersion 0.13.16 -ExpectedPreviousVersion 0.13.7 `
+  -ExpectedCurrentVersion 0.13.17 -ExpectedPreviousVersion 0.13.7 `
   -WorkDir C:\ci\smoke -WhatIf
 ```
 
@@ -110,7 +110,7 @@ Local parser/fixture and `-WhatIf` checks are not a real N-1/N/N-1 result. Do no
 
 ## Additive publish and backfill
 
-For the first `0.13.16` release, Publish uploads the smoke-tested exact `0.13.7-rollback.msi` to `v0.13.7` only if it is absent. It never replaces the original `0.13.7` Normal MSI or any other existing MSI. An existing exact Rollback must have valid GitHub metadata and the same digest as the smoke-tested artifact.
+For the first `0.13.17` release, Publish uploads the smoke-tested exact `0.13.7-rollback.msi` to `v0.13.7` only if it is absent. It never replaces the original `0.13.7` Normal MSI or any other existing MSI. An existing exact Rollback must have valid GitHub metadata and the same digest as the smoke-tested artifact.
 
 Existing `SHA256SUMS.txt` lines are preserved byte-for-byte. The existing exact Normal line must match the GitHub asset digest, and only the missing exact Rollback line is appended. A missing, duplicate, conflicting, or malformed Normal/Rollback line fails closed. The manifest is replaced only when preserved-plus-appended content differs; this is the sole controlled clobber exception.
 
