@@ -4,7 +4,11 @@ Ngày: 2026-12-01
 
 ## Trạng thái
 
-**Bản vá 0.13.14 đã hoàn tất và kiểm chứng local; chờ CI Build → Smoke → Publish.**
+**0.13.14 đã kiểm chứng local nhưng không được phát hành.**
+Workflow của tag `v0.13.14` bị hủy trước khi Publish chạy, sau khi phát hiện ba lời gọi
+`Assert-GithubAsset` dùng `-ExpectedSize [Int64]...` — PowerShell argument mode không nhận cast,
+nên Publish sẽ lỗi ngay sau khi release đã public. Tag `v0.13.14` được giữ nguyên (không di chuyển);
+bản thay thế là `0.13.15` với cast đã đặt trong ngoặc và regression tương ứng.
 
 - Bản public ổn định gần nhất: `v0.13.7`.
 - Các tag `v0.13.8` … `v0.13.13` đã push nhưng workflow thất bại trước Publish nên không có GitHub Release ổn định.
@@ -55,7 +59,7 @@ dù draft tồn tại (release ID `463906899`, `draft: true`, chưa có asset). 
 
 | Artifact | SHA-256 |
 |---|---|
-| EXE `0.13.14` | `3b7260e21c7cd36e79816bd4814a4a1efb054c76772609e4b2090fceaff155c0` |
+| EXE `0.13.14` | `29d2e7c3d29346da99371c3dee42e5a70a539173f8d7ad89b2dfddea4bbb7628` |
 | `xinghe-launcher-windows-x64-0.13.14.msi` | `be4c66c07a876d479c8c5a790a5c1eb86d7f270ded4e2b12d3d5b63655f73091` |
 | `xinghe-launcher-windows-x64-0.13.14-rollback.msi` | `e131d39c879258f771b889c9e79eded1c1917faafdb20e8b7c84469d0a4cbc0f` |
 
@@ -69,9 +73,4 @@ Screenshot:
 
 ## Gate còn lại
 
-1. CI Build → Smoke → Publish cho tag `v0.13.14`.
-2. Xác nhận GitHub Release `v0.13.14` public, đủ Normal, Rollback, `SHA256SUMS.txt`, digest và kích thước hợp lệ.
-3. Xác nhận `v0.13.7` vẫn giữ Normal gốc và có Rollback + manifest additive.
-4. Cài thử/upgrade thật và kiểm tra update 0.13.7 → 0.13.14.
-
-L3 security review chạy lại cho commit 0.13.14 trước push.
+Không còn — bản này được thay bằng `0.13.15`. Xem `RELEASE_0.13.15_REPORT.md`.

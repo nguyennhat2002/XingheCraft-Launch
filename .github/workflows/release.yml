@@ -717,7 +717,7 @@ jobs:
           foreach ($name in @($currentNormalName, $currentRollbackName, "SHA256SUMS.txt")) {
             if (@($publishedNames | Where-Object { $_ -ceq $name }).Count -ne 1) { throw "Published Current release is missing exact asset $name" }
           }
-          Assert-GithubAsset -Asset (Find-Asset -Release $published -Name $currentNormalName) -Name $currentNormalName -ExpectedHash $currentNormalHash -ExpectedSize [Int64]$expectedCurrentAssets[$currentNormalName].Size
-          Assert-GithubAsset -Asset (Find-Asset -Release $published -Name $currentRollbackName) -Name $currentRollbackName -ExpectedHash $currentRollbackHash -ExpectedSize [Int64]$expectedCurrentAssets[$currentRollbackName].Size
-          Assert-GithubAsset -Asset (Find-Asset -Release $published -Name "SHA256SUMS.txt") -Name "SHA256SUMS.txt" -ExpectedHash $currentManifestHash -ExpectedSize [Int64]$expectedCurrentAssets["SHA256SUMS.txt"].Size
+          Assert-GithubAsset -Asset (Find-Asset -Release $published -Name $currentNormalName) -Name $currentNormalName -ExpectedHash $currentNormalHash -ExpectedSize ([Int64]$expectedCurrentAssets[$currentNormalName].Size)
+          Assert-GithubAsset -Asset (Find-Asset -Release $published -Name $currentRollbackName) -Name $currentRollbackName -ExpectedHash $currentRollbackHash -ExpectedSize ([Int64]$expectedCurrentAssets[$currentRollbackName].Size)
+          Assert-GithubAsset -Asset (Find-Asset -Release $published -Name "SHA256SUMS.txt") -Name "SHA256SUMS.txt" -ExpectedHash $currentManifestHash -ExpectedSize ([Int64]$expectedCurrentAssets["SHA256SUMS.txt"].Size)
           Write-Output "PASS: N-1 Rollback backfilled additively; Current Normal/Rollback/checksums verified and published after Smoke."
