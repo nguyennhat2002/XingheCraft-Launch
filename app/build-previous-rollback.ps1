@@ -45,6 +45,15 @@ function Assert-Equal {
     }
 }
 
+function Restore-EnvironmentVariable {
+    param([Parameter(Mandatory = $true)][string]$Name, [AllowNull()][string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) {
+        Remove-Item -LiteralPath "Env:$Name" -ErrorAction SilentlyContinue
+    } else {
+        [Environment]::SetEnvironmentVariable($Name, $Value, "Process")
+    }
+}
+
 function Invoke-GitCapture {
     param([Parameter(Mandatory = $true)][string]$WorkingTree, [Parameter(Mandatory = $true)][string[]]$Arguments)
     $previousPreference = $ErrorActionPreference
@@ -174,8 +183,8 @@ function Remove-InvocationResources {
         [Parameter(Mandatory = $true)][string]$TempRoot,
         [Parameter(Mandatory = $true)][bool]$WorktreeAttempted,
         [Parameter(Mandatory = $true)][bool]$CreatedTempRoot,
-        [int]$RetryCount = 3,
-        [int]$RetryDelayMilliseconds = 200
+        [int]$RetryCount = 20,
+        [int]$RetryDelayMilliseconds = 500
     )
     $errors = New-Object Collections.Generic.List[string]
     $attempts = [Math]::Max(1, $RetryCount)
@@ -297,7 +306,7 @@ try {
     }
 
     # Fetch before enabling offline mode; the temporary target never changes the shared checkout.
-    [Environment]::SetEnvironmentVariable("CARGO_NET_OFFLINE", $null, "Process")
+    $env:CARGO_NET_OFFLINE = "false"
     Write-Output "Caching exact N-1 dependencies with cargo fetch --locked"
     & cargo fetch --locked --manifest-path $manifest
     if ($LASTEXITCODE -ne 0) { throw "cargo fetch --locked failed with exit code $LASTEXITCODE." }
@@ -379,6 +388,8 @@ try {
     $primaryError = $_
 }
 try {
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
     try {
         $cleanupErrors = @(Remove-InvocationResources `
             -RepositoryRoot $repositoryRoot `
@@ -399,7 +410,7 @@ try {
         throw "N-1 Rollback cleanup failed: $($cleanupErrors -join ' ')"
     }
 } finally {
-    [Environment]::SetEnvironmentVariable("CARGO_NET_OFFLINE", $previousCargoOffline, "Process")
-    [Environment]::SetEnvironmentVariable("CARGO_TARGET_DIR", $previousCargoTargetDir, "Process")
-    [Environment]::SetEnvironmentVariable("WIX_TEMP", $previousWixTemp, "Process")
+    Restore-EnvironmentVariable -Name "CARGO_NET_OFFLINE" -Value $previousCargoOffline
+    Restore-EnvironmentVariable -Name "CARGO_TARGET_DIR" -Value $previousCargoTargetDir
+    Restore-EnvironmentVariable -Name "WIX_TEMP" -Value $previousWixTemp
 }
