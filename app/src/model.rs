@@ -178,7 +178,7 @@ impl State {
         Ok(())
     }
 }
-fn version(s: &str) -> Option<semver::Version> {
+pub fn version(s: &str) -> Option<semver::Version> {
     let start = s.find(|c: char| c.is_ascii_digit())?;
     let s = &s[start..];
     semver::Version::parse(s).ok().or_else(|| {
@@ -189,16 +189,31 @@ fn version(s: &str) -> Option<semver::Version> {
         }
     })
 }
+pub fn compare_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    Some(version(left)?.cmp_precedence(&version(right)?))
+}
 pub fn is_newer(latest: &str, current: &str) -> bool {
-    match (version(latest), version(current)) {
-        (Some(a), Some(b)) => a.cmp_precedence(&b) == std::cmp::Ordering::Greater,
-        _ => false,
-    }
+    compare_versions(latest, current) == Some(std::cmp::Ordering::Greater)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compare_versions_orders_stable_and_prerelease_versions() {
+        use std::cmp::Ordering;
+        assert_eq!(
+            compare_versions("v1.10.0", "1.9.0"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_versions("2.0.0-rc.1", "2.0.0"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(compare_versions("garbage", "1.0.0"), None);
+    }
+
     #[test]
     fn versions() {
         assert!(is_newer("v1.10.0", "1.9.0"));

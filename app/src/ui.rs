@@ -1,7 +1,8 @@
 use crate::{
     Options,
     desktop::{self, Desktop, DesktopEvent},
-    i18n,
+    diagnostics, i18n,
+    scheduler::{self, SchedulerInput},
     style::{self, Glyph, Palette},
     updater,
 };
@@ -30,6 +31,7 @@ enum Dialog {
     Settings,
     History(String),
     Remove(String),
+    Rollback(String),
     About,
     TrayHint,
 }
@@ -241,6 +243,23 @@ fn save_state(state: &State, data: &Path, capabilities: Capabilities) -> Result<
     state.save(data)
 }
 
+fn diagnostics_status_text(status: &diagnostics::LoggerStatus) -> String {
+    if let Some(error) = &status.last_error {
+        if status.initialized {
+            format!("Logging error: {error}")
+        } else {
+            format!("Logging unavailable: {error}")
+        }
+    } else if status.initialized {
+        status.log_dir.as_ref().map_or_else(
+            || "Logging active".to_owned(),
+            |directory| format!("Logging active: {}", directory.display()),
+        )
+    } else {
+        "Logging unavailable".to_owned()
+    }
+}
+
 pub struct Launcher {
     state: State,
     data: PathBuf,
@@ -259,6 +278,8 @@ pub struct Launcher {
     search: String,
     search_id: Id,
     hidden: bool,
+    window_hidden: bool,
+    window_minimized: bool,
     page: Option<String>,
     dialog: Option<Dialog>,
     checking: bool,
@@ -340,6 +361,8 @@ impl Launcher {
             desktop: None,
             quit_requested,
             show_requested,
+            window_hidden: options.background,
+            window_minimized: false,
             options,
             frame: 0,
             screenshot_requested: false,
@@ -407,17 +430,164 @@ impl Launcher {
     fn message(&mut self, text: String, error: bool) {
         self.toast = Some((text, error, Instant::now()));
     }
+    fn handle_diagnostics_export(&mut self, result: diagnostics::ExportResult) {
+        let saved = result.snapshot_path.is_some();
+        let copied = result.copied;
+        let snapshot_name = result
+            .snapshot_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map_or_else(
+                || "local snapshot".to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+        let detail = result.error.clone().unwrap_or_else(|| {
+            if saved && copied {
+                "no additional diagnostics error was reported".to_owned()
+            } else if !saved && !copied {
+                "save and clipboard both failed without error details".to_owned()
+            } else if !saved {
+                "local snapshot save failed without error details".to_owned()
+            } else {
+                "clipboard copy failed without error details".to_owned()
+            }
+        });
+        let (text, error) = match (saved, copied, result.error.is_some()) {
+            (true, true, false) => (
+                format!("Diagnostics copied and saved to {snapshot_name}."),
+                false,
+            ),
+            (false, true, _) => (
+                format!("Diagnostics copied, but the local snapshot could not be saved: {detail}"),
+                true,
+            ),
+            (true, false, _) => (
+                format!("Diagnostics saved to {snapshot_name}, but could not be copied: {detail}"),
+                true,
+            ),
+            (false, false, _) => (
+                format!("Diagnostics could not be copied or saved: {detail}"),
+                true,
+            ),
+            (true, true, true) => (
+                format!(
+                    "Diagnostics copied and saved to {snapshot_name}, but diagnostics reported an error: {detail}"
+                ),
+                true,
+            ),
+        };
+        if error {
+            log::warn!(
+                target: "diagnostics",
+                "export_finished snapshot_saved={saved} copied={copied} error={detail}"
+            );
+        } else {
+            log::info!(
+                target: "diagnostics",
+                "export_finished snapshot_saved={saved} copied={copied}"
+            );
+        }
+        self.message(text, error);
+    }
+    fn copy_diagnostics(&mut self) {
+        if let Err(error) = self.capabilities.require_package_mutation() {
+            log::warn!(target: "diagnostics", "export_blocked reason=capabilities");
+            self.message(error, true);
+            return;
+        }
+        log::info!(target: "diagnostics", "export_requested");
+        let result = diagnostics::export_snapshot(&self.data, &self.diagnostics_snapshot());
+        self.handle_diagnostics_export(result);
+    }
+    fn diagnostics_log_dir(&self) -> PathBuf {
+        let status = diagnostics::status();
+        if status.initialized {
+            status.log_dir
+        } else {
+            None
+        }
+        .unwrap_or_else(|| self.data.join("logs"))
+    }
+    fn open_log_folder(&mut self) {
+        log::info!(target: "diagnostics", "log_folder_open_requested");
+        let directory = self.diagnostics_log_dir();
+        self.open_path(&directory);
+    }
+    fn diagnostics_snapshot(&self) -> diagnostics::Snapshot {
+        let track = self
+            .state
+            .settings
+            .tracks
+            .get(model::LAUNCHER_ID)
+            .map_or("stable", String::as_str);
+        let last_check = self.state.last_check.map_or_else(
+            || "Never".to_owned(),
+            |timestamp| {
+                chrono::DateTime::<chrono::Utc>::from_timestamp(timestamp, 0).map_or_else(
+                    || timestamp.to_string(),
+                    |time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                )
+            },
+        );
+        diagnostics::Snapshot {
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            os: format!(
+                "{} ({})",
+                std::env::consts::OS,
+                if cfg!(debug_assertions) {
+                    "debug"
+                } else {
+                    "release"
+                }
+            ),
+            architecture: std::env::consts::ARCH.into(),
+            settings: format!(
+                "theme={}; language={}; automatic_checks={}; track={track}; close_to_tray={}",
+                self.state.settings.theme,
+                self.state.settings.language,
+                self.state.settings.automatic_checks,
+                self.state.settings.close_to_tray
+            ),
+            updater_intent: self
+                .self_update
+                .intent()
+                .map_or_else(|| "None".to_owned(), |intent| format!("{intent:?}")),
+            updater_phase: format!("{:?}", self.self_update.phase()),
+            updater_status: self.self_update.status.clone(),
+            updater_tag: self
+                .self_update
+                .intent_tag()
+                .or_else(|| self.self_update.release_tag())
+                .unwrap_or("None")
+                .into(),
+            last_check,
+            pending_msi_removals: self.state.pending_msi_removals.len().to_string(),
+            log_tail: diagnostics::read_log_tail(&self.data),
+        }
+    }
     fn save_now(&mut self) -> bool {
         if !self.capabilities.allows_persistence() {
             return true;
         }
         if let Err(e) = save_state(&self.state, &self.data, self.capabilities) {
+            log::error!(target: "lifecycle", "state_save_failed error={e}");
             self.message(format!("Could not save preferences: {e}"), true);
             false
         } else {
             self.dirty = false;
             self.saved = Instant::now();
             true
+        }
+    }
+    fn autosave_if_due(&mut self) {
+        if !self.capabilities.allows_persistence()
+            || !self.dirty
+            || self.saved.elapsed() < Duration::from_millis(750)
+        {
+            return;
+        }
+        if !self.save_now() {
+            self.saved = Instant::now();
         }
     }
     fn bump_installed_revision(&mut self) {
@@ -443,6 +613,7 @@ impl Launcher {
     }
     fn start_discovery_using(&mut self, spawn: &mut DiscoverySpawn) {
         if let Err(error) = self.capabilities.require_package_mutation() {
+            log::warn!(target: "discovery", "discovery_blocked reason=capabilities");
             self.message(error, true);
             return;
         }
@@ -451,11 +622,29 @@ impl Launcher {
         }
         if let Err(error) = spawn(self.state.clone(), self.capabilities, self.tx.clone()) {
             self.discovery_revision = None;
+            log::error!(target: "discovery", "discovery_failed error={error}");
             self.message(error, true);
         }
     }
     fn discovery_retry_ready(&self) -> bool {
         self.discovery_retry && self.jobs.is_empty() && self.discovery_revision.is_none()
+    }
+    fn next_repaint_delay(&self, minimized: bool) -> Option<Duration> {
+        let busy = self.checking
+            || !self.jobs.is_empty()
+            || self.discovery_revision.is_some()
+            || !self.history_loading.is_empty()
+            || self.self_update.has_active_worker();
+        scheduler::next_delay(SchedulerInput {
+            window_hidden: self.window_hidden || minimized,
+            busy,
+            dirty: self.capabilities.allows_persistence() && self.dirty,
+            since_save: self.saved.elapsed(),
+            since_check: self.checked.elapsed(),
+            automatic_checks: self.capabilities.allows_network()
+                && self.state.settings.automatic_checks,
+            discovery_retry_ready: self.discovery_retry_ready(),
+        })
     }
     fn retry_discovery_if_ready(&mut self) {
         #[cfg(test)]
@@ -473,6 +662,7 @@ impl Launcher {
             return;
         }
         self.discovery_retry = false;
+        log::info!(target: "discovery", "discovery_retry_started");
         self.start_discovery_using(spawn);
     }
     fn apply_auto_install(&mut self) {
@@ -708,6 +898,7 @@ impl Launcher {
     }
     fn events(&mut self, ctx: &Context) {
         while let Ok(e) = self.rx.try_recv() {
+            ctx.request_repaint();
             match e {
                 Event::Discovered {
                     installed,
@@ -718,6 +909,10 @@ impl Launcher {
                     let expected_revision = self.discovery_revision.take();
                     if expected_revision != Some(self.installed_revision) {
                         self.discovery_retry = true;
+                        log::warn!(
+                            target: "discovery",
+                            "discovery_retry_scheduled reason=revision_mismatch"
+                        );
                         ctx.request_repaint();
                         continue;
                     }
@@ -762,6 +957,7 @@ impl Launcher {
                             self.apply_auto_install();
                         }
                     } else {
+                        log::error!(target: "discovery", "discovery_incomplete");
                         self.message(
                             "Installed-application discovery was incomplete. Pending MSI removals and existing application state were kept. Restart Xinghe Launcher to retry discovery.".into(),
                             true,
@@ -916,7 +1112,6 @@ impl Launcher {
                     self.message(error_message(message, &recovery), true);
                 }
             }
-            ctx.request_repaint();
         }
         let events: Vec<_> = self
             .desktop
@@ -932,10 +1127,7 @@ impl Launcher {
                     updater::UpdaterEvent::Checked { .. } | updater::UpdaterEvent::Downloaded => {}
                     updater::UpdaterEvent::Installed {
                         reboot_required: true,
-                    } => self.message(
-                        "Update installed. Restart your computer to finish the update.".into(),
-                        false,
-                    ),
+                    } => self.message(self.self_update.status.clone(), false),
                     updater::UpdaterEvent::Installed {
                         reboot_required: false,
                     } => self.quit(ctx),
@@ -946,27 +1138,51 @@ impl Launcher {
         self.retry_discovery_if_ready();
     }
 
+    fn should_render(&self, minimized: bool) -> bool {
+        !self.window_hidden && !minimized
+    }
+    fn set_window_hidden(&mut self, ctx: &Context, hidden: bool) {
+        if self.window_hidden != hidden {
+            log::info!(target: "lifecycle", "window_visibility_changed hidden={hidden}");
+        }
+        self.window_hidden = hidden;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(!hidden));
+    }
+    fn show_window(&mut self, ctx: &Context) {
+        log::info!(target: "lifecycle", "window_show_requested");
+        self.options.background = false;
+        self.set_window_hidden(ctx, false);
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
     fn handle_desktop_event(&mut self, ctx: &Context, event: DesktopEvent) {
+        log::info!(target: "desktop", "desktop_event_received action={event:?}");
         match event {
-            DesktopEvent::Show => {
-                self.options.background = false;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-            }
+            DesktopEvent::Show => self.show_window(ctx),
             DesktopEvent::Check => self.check(),
-            DesktopEvent::Settings => self.dialog = Some(Dialog::Settings),
+            DesktopEvent::Settings => {
+                self.dialog = Some(Dialog::Settings);
+                self.show_window(ctx);
+            }
             DesktopEvent::Quit => self.quit(ctx),
         }
     }
 
     fn apply_background_mode(&mut self, ctx: &Context, desktop_available: bool) {
-        if self.options.background && desktop_available {
-            if !self.show_requested.load(Ordering::Acquire) {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            }
-            self.options.background = false;
+        if !self.options.background {
+            return;
         }
+        self.options.background = false;
+        if self.options.diagnostic()
+            || !desktop_available
+            || self.show_requested.load(Ordering::Acquire)
+        {
+            log::info!(target: "lifecycle", "background_show_preserved");
+            self.window_hidden = false;
+            return;
+        }
+        log::info!(target: "lifecycle", "background_hide_requested");
+        self.set_window_hidden(ctx, true);
     }
 
     fn handle_close_request(&mut self, ctx: &Context, desktop_available: bool) {
@@ -980,9 +1196,10 @@ impl Launcher {
             && desktop_available
             && !self.quit_requested.load(Ordering::Acquire)
         {
+            log::info!(target: "lifecycle", "close_to_tray_requested");
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             if self.state.settings.dismissed_notices.contains("tray-hint") {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                self.set_window_hidden(ctx, true);
             } else {
                 self.dialog = Some(Dialog::TrayHint);
             }
@@ -996,6 +1213,8 @@ impl Launcher {
         if self.exit {
             return;
         }
+        log::info!(target: "lifecycle", "process_quit_requested reason=ui");
+        self.self_update.cancel_download();
         for j in self.jobs.values() {
             j.control.cancelled.store(true, Ordering::Relaxed);
         }
@@ -1188,17 +1407,25 @@ impl Launcher {
     }
     fn banner(&mut self, ui: &mut Ui) {
         let phase = self.self_update.phase();
+        let intent = self.self_update.intent();
+        let rollback = intent == Some(updater::UpdateIntent::Rollback);
         let has_update = self.self_update.has_update();
         let restart_required = phase == updater::Phase::RestartRequired;
         let can_restart = self.self_update.can_restart();
-        let busy = matches!(
+        let updater_busy = self.self_update.is_busy();
+        let working = matches!(
             phase,
-            updater::Phase::Checking | updater::Phase::Downloading | updater::Phase::Installing
+            updater::Phase::Checking
+                | updater::Phase::Downloading
+                | updater::Phase::Installing
+                | updater::Phase::Restarting
         );
+        let busy = updater_busy || working;
         if self.state.settings.dismissed_notices.contains("welcome")
             && !has_update
             && !restart_required
             && !can_restart
+            && !rollback
         {
             return;
         }
@@ -1212,7 +1439,9 @@ impl Launcher {
             StrokeKind::Inside,
         );
         style::paint_orbit(ui.painter(), rect.left_top() + vec2(48.0, 28.0), 25.0, p);
-        let label = if restart_required {
+        let label = if rollback {
+            "ROLLBACK"
+        } else if restart_required {
             "RESTART"
         } else if has_update || busy {
             "UPDATE"
@@ -1252,8 +1481,9 @@ impl Launcher {
                 .max_rect(actions)
                 .layout(Layout::right_to_left(Align::Center)),
             |ui| {
-                let dismiss =
-                    ui.add_enabled(!busy && !restart_required && !can_restart, |ui: &mut Ui| {
+                let dismiss = ui.add_enabled(
+                    !updater_busy && !restart_required && !can_restart,
+                    |ui: &mut Ui| {
                         style::icon_button(
                             ui,
                             Glyph::Close,
@@ -1261,7 +1491,8 @@ impl Launcher {
                             vec2(34.0, 34.0),
                             false,
                         )
-                    });
+                    },
+                );
                 if dismiss.clicked() {
                     if has_update {
                         self.self_update.dismiss();
@@ -1278,42 +1509,75 @@ impl Launcher {
                 }
                 let (action, enabled) = if restart_required {
                     ("Restart required", false)
-                } else if busy {
-                    ("Working…", false)
-                } else if self.self_update.can_restart() {
+                } else if phase == updater::Phase::Downloading {
                     (
-                        if phase == updater::Phase::Failed {
-                            "Retry update"
+                        if rollback {
+                            "Download rollback"
                         } else {
-                            "Restart to update"
+                            "Working…"
+                        },
+                        false,
+                    )
+                } else if working {
+                    ("Working…", false)
+                } else if can_restart {
+                    (
+                        match (rollback, phase) {
+                            (true, updater::Phase::Failed) => "Retry rollback",
+                            (true, _) => "Restart to roll back",
+                            (false, updater::Phase::Failed) => "Retry update",
+                            (false, _) => "Restart to update",
                         },
                         true,
                     )
-                } else if self.self_update.can_prepare() {
+                } else if self
+                    .self_update
+                    .can_prepare(intent.unwrap_or(updater::UpdateIntent::Upgrade))
+                {
                     (
-                        if phase == updater::Phase::Failed {
-                            "Retry download"
-                        } else {
-                            "Download update"
+                        match (intent, phase) {
+                            (Some(updater::UpdateIntent::Rollback), updater::Phase::Failed) => {
+                                "Retry rollback"
+                            }
+                            (Some(updater::UpdateIntent::Rollback), _) => "Download rollback",
+                            (Some(updater::UpdateIntent::Upgrade), updater::Phase::Failed) => {
+                                "Retry download"
+                            }
+                            _ => "Download update",
                         },
                         true,
                     )
                 } else {
                     ("Launcher settings", true)
                 };
-                let response = ui.add_enabled(enabled, |ui: &mut Ui| {
-                    style::button(ui, action, 174.0, true)
-                });
+                let response = if rollback {
+                    ui.add_enabled(enabled, |ui: &mut Ui| {
+                        ui.add_sized(
+                            [174.0, style::CONTROL],
+                            Button::new(RichText::new(action).color(p.on_inverted))
+                                .fill(p.blue)
+                                .corner_radius(CornerRadius::same(10)),
+                        )
+                    })
+                } else {
+                    ui.add_enabled(enabled, |ui: &mut Ui| {
+                        style::button(ui, action, 174.0, true)
+                    })
+                };
                 if response.clicked() {
-                    if self.self_update.can_restart() {
+                    if can_restart {
                         if let Err(error) = self.self_update.restart() {
                             self.message(error, true);
                         }
-                    } else if self.self_update.can_prepare() {
-                        if let Err(error) = self
-                            .self_update
-                            .prepare(&self.state.settings.self_update_repo, &self.data)
-                        {
+                    } else if self
+                        .self_update
+                        .can_prepare(intent.unwrap_or(updater::UpdateIntent::Upgrade))
+                    {
+                        if let Err(error) = self.self_update.prepare(
+                            &self.state.settings.self_update_repo,
+                            &self.data,
+                            intent.unwrap_or(updater::UpdateIntent::Upgrade),
+                        ) {
                             self.message(error, true);
                         }
                     } else {
@@ -2260,6 +2524,59 @@ impl Launcher {
                         });
                     });
                 }
+                Dialog::Rollback(tag) => {
+                    Frame::new().inner_margin(Margin::same(24)).show(ui, |ui| {
+                        ui.set_width(520.0_f32.min(ctx.screen_rect().width() - 88.0));
+                        ui.heading(format!("Roll back to {tag}?"));
+                        ui.add_space(16.0);
+                        ui.label(
+                            "This rolls back only to the immediately previous stable release (N-1).",
+                        );
+                        ui.add_space(10.0);
+                        ui.label("Your preferences, state, and user apps will be preserved.");
+                        ui.add_space(10.0);
+                        ui.label("Rollback is not automatic.");
+                        ui.add_space(10.0);
+                        ui.label(
+                            "The rollback MSI will be downloaded and verified with SHA-256 before installation.",
+                        );
+                        ui.add_space(20.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_sized([110.0, style::CONTROL], Button::new(self.t("Cancel")))
+                                .clicked()
+                            {
+                                self.dialog = None;
+                            }
+                            let can_prepare =
+                                self.self_update
+                                    .can_prepare(updater::UpdateIntent::Rollback);
+                            if ui
+                                .add_enabled(can_prepare, |ui: &mut Ui| {
+                                    ui.add_sized(
+                                        [180.0, style::CONTROL],
+                                        Button::new(
+                                            RichText::new("Confirm rollback").color(p.on_inverted),
+                                        )
+                                        .fill(p.blue)
+                                        .corner_radius(CornerRadius::same(10)),
+                                    )
+                                })
+                                .clicked()
+                            {
+                                match self.self_update.prepare(
+                                    &self.state.settings.self_update_repo,
+                                    &self.data,
+                                    updater::UpdateIntent::Rollback,
+                                ) {
+                                    Ok(true) => self.dialog = None,
+                                    Ok(false) => {}
+                                    Err(error) => self.message(error, true),
+                                }
+                            }
+                        });
+                    });
+                }
                 Dialog::About=>{
                     Frame::new().inner_margin(Margin::same(24)).show(ui,|ui|{
                         ui.set_width(480.0_f32.min(ctx.screen_rect().width()-88.0));
@@ -2275,7 +2592,13 @@ impl Launcher {
                         ui.set_width(450.0_f32.min(ctx.screen_rect().width()-88.0));ui.heading(self.t("Running in the background"));ui.add_space(12.0);
                         ui.label("Xinghe Launcher can keep checking for updates in the system tray. Use the tray menu to reopen it or quit.");ui.add_space(20.0);
                         ui.horizontal(|ui|{
-                            if style::button(ui,self.t("Done"),100.0,true).clicked(){self.state.settings.dismissed_notices.insert("tray-hint".into());self.dialog=None;ctx.send_viewport_cmd(ViewportCommand::Visible(false));}
+                            if style::button(ui,self.t("Done"),100.0,true).clicked(){
+                                self.state.settings.dismissed_notices.insert("tray-hint".into());
+                                self.dirty=true;
+                                self.dialog=None;
+                                self.set_window_hidden(ctx,true);
+                                self.save_now();
+                            }
                             if style::button(ui,self.t("Quit launcher"),180.0,false).clicked(){self.quit(ctx);}
                         });
                     });
@@ -2365,6 +2688,18 @@ impl Launcher {
                         );
                     }
                 });
+        });
+        style::section(ui, "Diagnostics", |ui| {
+            let status = diagnostics::status();
+            ui.label(diagnostics_status_text(&status));
+            ui.horizontal_wrapped(|ui| {
+                if style::button(ui, "Copy diagnostics", 190.0, false).clicked() {
+                    self.copy_diagnostics();
+                }
+                if style::button(ui, "Open log folder", 190.0, false).clicked() {
+                    self.open_log_folder();
+                }
+            });
         });
         style::section(ui, t("Updates"), |ui| {
             ui.label(t("Check for updates"));
@@ -2543,6 +2878,27 @@ impl Launcher {
             }
             if !self.self_update.status.is_empty() {
                 ui.label(&self.self_update.status);
+            }
+            let rollback_tag = self.self_update.rollback_tag().map(str::to_owned);
+            if self
+                .self_update
+                .can_prepare(updater::UpdateIntent::Rollback)
+                && let Some(tag) = rollback_tag
+            {
+                ui.add_space(6.0);
+                let label = format!("Rollback to {tag}");
+                if ui
+                    .add_sized(
+                        [230.0, style::CONTROL],
+                        Button::new(&label)
+                            .fill(p.surface)
+                            .stroke(Stroke::new(1.0_f32, p.strong))
+                            .corner_radius(CornerRadius::same(10)),
+                    )
+                    .clicked()
+                {
+                    self.dialog = Some(Dialog::Rollback(tag));
+                }
             }
         });
     }
@@ -2857,6 +3213,11 @@ fn discovery_recovery_message(recovery: &[backend::RecoveryNotice]) -> Option<(S
 
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        if minimized != self.window_minimized {
+            self.window_minimized = minimized;
+            log::info!(target: "lifecycle", "window_minimize_changed minimized={minimized}");
+        }
         if !self.exit && self.quit_requested.load(Ordering::Acquire) {
             self.quit(ctx);
         }
@@ -2890,38 +3251,35 @@ impl eframe::App for Launcher {
                 self.page = None;
             }
         }
-        style::paint_background(ctx);
-        self.header(ctx);
-        self.footer(ctx);
-        CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(Color32::TRANSPARENT)
-                    .inner_margin(Margin {
-                        left: 20,
-                        right: 20,
-                        top: 18,
-                        bottom: 0,
-                    }),
-            )
-            .show(ctx, |ui| {
-                if let Some(id) = self.page.clone() {
-                    self.details(ui, &id);
-                } else {
-                    self.catalog(ui);
-                }
-            });
-        self.dialogs(ctx);
-        self.toast(ctx);
+        if self.should_render(minimized) {
+            style::paint_background(ctx);
+            self.header(ctx);
+            self.footer(ctx);
+            CentralPanel::default()
+                .frame(
+                    Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(Margin {
+                            left: 20,
+                            right: 20,
+                            top: 18,
+                            bottom: 0,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    if let Some(id) = self.page.clone() {
+                        self.details(ui, &id);
+                    } else {
+                        self.catalog(ui);
+                    }
+                });
+            self.dialogs(ctx);
+            self.toast(ctx);
+        }
         if before != serde_json::to_vec(&self.state.settings).unwrap_or_default() {
             self.dirty = true;
         }
-        if self.capabilities.allows_persistence()
-            && self.dirty
-            && self.saved.elapsed() > Duration::from_millis(750)
-        {
-            self.save_now();
-        }
+        self.autosave_if_due();
         if self.periodic_check_due() {
             self.check();
         }
@@ -2929,13 +3287,12 @@ impl eframe::App for Launcher {
             self.smoke(ctx);
         }
         self.capture(ctx);
-        ctx.request_repaint_after(if self.checking || !self.jobs.is_empty() {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_secs(1)
-        });
+        if let Some(delay) = self.next_repaint_delay(minimized) {
+            ctx.request_repaint_after(delay);
+        }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        log::info!(target: "lifecycle", "process_exit");
         for j in self.jobs.values() {
             j.control.cancelled.store(true, Ordering::Relaxed);
         }
@@ -3157,6 +3514,8 @@ mod tests {
             search: String::new(),
             search_id: Id::new("m1-test-search"),
             hidden: false,
+            window_hidden: false,
+            window_minimized: false,
             page: None,
             dialog: None,
             checking: false,
@@ -3204,6 +3563,7 @@ mod tests {
         for show_requested in [false, true] {
             let (mut launcher, ctx, _temp) = header_fixture("dark");
             launcher.options.background = true;
+            launcher.window_hidden = true;
             launcher
                 .show_requested
                 .store(show_requested, Ordering::Release);
@@ -3215,8 +3575,15 @@ mod tests {
             assert_eq!(
                 commands
                     .iter()
-                    .any(|command| matches!(command, ViewportCommand::Visible(false))),
-                !show_requested
+                    .filter(|command| matches!(command, ViewportCommand::Visible(false)))
+                    .count(),
+                usize::from(!show_requested)
+            );
+            assert_eq!(launcher.window_hidden, !show_requested);
+            assert!(
+                !commands
+                    .iter()
+                    .any(|command| matches!(command, ViewportCommand::Visible(true)))
             );
             assert!(!launcher.options.background);
         }
@@ -3226,6 +3593,7 @@ mod tests {
     fn viewport_lifecycle_show_restores_and_focuses_a_background_viewport() {
         let (mut launcher, ctx, _temp) = header_fixture("dark");
         launcher.options.background = true;
+        launcher.window_hidden = true;
         launcher.show_requested.store(true, Ordering::Release);
 
         let output = ctx.run(header_input(Vec::new()), |ctx| {
@@ -3233,6 +3601,8 @@ mod tests {
             launcher.apply_background_mode(ctx, true);
         });
         let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+        assert!(!launcher.window_hidden);
+        assert!(!launcher.options.background);
         assert!(
             commands
                 .iter()
@@ -3327,6 +3697,7 @@ mod tests {
         });
         let commands = &output.viewport_output[&ViewportId::ROOT].commands;
         assert!(!launcher.exit);
+        assert!(launcher.window_hidden);
         assert!(
             commands
                 .iter()
@@ -3370,6 +3741,1204 @@ mod tests {
         style::apply(&ctx, theme);
         launcher.last_theme = theme.into();
         (launcher, ctx, temp)
+    }
+
+    fn update_input(minimized: bool) -> RawInput {
+        let mut input = header_input(Vec::new());
+        input.predicted_dt = 0.0;
+        if minimized {
+            input.viewports.insert(
+                ViewportId::ROOT,
+                ViewportInfo {
+                    minimized: Some(true),
+                    ..ViewportInfo::default()
+                },
+            );
+        }
+        input
+    }
+
+    fn run_update(launcher: &mut Launcher, ctx: &Context, minimized: bool) -> FullOutput {
+        let _ = ctx.run(update_input(minimized), |_| {});
+        let mut frame = eframe::Frame::_new_kittest();
+        ctx.run(update_input(minimized), |ctx| {
+            eframe::App::update(launcher, ctx, &mut frame)
+        })
+    }
+
+    fn assert_deadline_delay(
+        actual: Duration,
+        deadline: Duration,
+        elapsed_before: Duration,
+        elapsed_after: Duration,
+    ) {
+        assert!(
+            actual <= deadline.saturating_sub(elapsed_before),
+            "delay {actual:?} must not exceed the deadline remaining before sampling"
+        );
+        assert!(
+            actual >= deadline.saturating_sub(elapsed_after),
+            "delay {actual:?} must not precede the deadline remaining after sampling"
+        );
+    }
+
+    #[test]
+    fn settings_event_shows_and_focuses_the_window() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.window_hidden = true;
+        launcher.options.background = true;
+
+        let output = ctx.run(header_input(Vec::new()), |ctx| {
+            launcher.handle_desktop_event(ctx, DesktopEvent::Settings);
+        });
+        let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+
+        assert!(!launcher.window_hidden);
+        assert!(!launcher.options.background);
+        assert!(matches!(launcher.dialog, Some(Dialog::Settings)));
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| matches!(command, ViewportCommand::Visible(true)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| matches!(command, ViewportCommand::Minimized(false)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| matches!(command, ViewportCommand::Focus))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn tray_check_keeps_a_hidden_window_background_only() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.capabilities = Capabilities::ordinary(true);
+        launcher.window_hidden = true;
+
+        let output = ctx.run(header_input(Vec::new()), |ctx| {
+            launcher.handle_desktop_event(ctx, DesktopEvent::Check);
+        });
+        let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+
+        assert!(launcher.window_hidden);
+        assert!(commands.is_empty());
+        assert!(launcher.toast.as_ref().is_some());
+    }
+
+    #[test]
+    fn hidden_or_minimized_window_skips_all_rendering_but_keeps_autosave() {
+        let (mut launcher, _ctx, _temp) = header_fixture("dark");
+        launcher.window_hidden = true;
+        assert!(!launcher.should_render(false));
+        launcher.window_hidden = false;
+        assert!(!launcher.should_render(true));
+
+        for minimized in [false, true] {
+            let (mut launcher, ctx, temp) = header_fixture("dark");
+            launcher.state.settings.automatic_checks = false;
+            launcher.window_hidden = !minimized;
+            launcher.dialog = Some(Dialog::About);
+            launcher.toast = Some(("background message".into(), false, Instant::now()));
+            launcher.dirty = true;
+            launcher.saved = Instant::now() - Duration::from_millis(800);
+
+            let output = run_update(&mut launcher, &ctx, minimized);
+
+            assert!(output.shapes.is_empty());
+            assert!(!launcher.dirty);
+            assert!(temp.path().join("state.json").is_file());
+            assert_eq!(launcher.window_hidden, !minimized);
+            assert_eq!(
+                output.viewport_output[&ViewportId::ROOT].repaint_delay,
+                Duration::MAX
+            );
+        }
+    }
+
+    #[test]
+    fn visible_window_renders_and_repaints_every_second() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.automatic_checks = false;
+
+        let output = run_update(&mut launcher, &ctx, false);
+
+        assert!(!output.shapes.is_empty());
+        assert_eq!(
+            output.viewport_output[&ViewportId::ROOT].repaint_delay,
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn diagnostic_background_mode_stays_renderable_and_runs_smoke_logic() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.capabilities = Capabilities::diagnostic();
+        launcher.options.background = true;
+        launcher.options.smoke = true;
+        launcher.window_hidden = true;
+
+        let output = run_update(&mut launcher, &ctx, false);
+        let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+
+        assert!(!launcher.window_hidden);
+        assert!(!launcher.options.background);
+        assert_eq!(launcher.frame, 1);
+        assert!(!output.shapes.is_empty());
+        assert!(commands.is_empty());
+        assert_eq!(
+            output.viewport_output[&ViewportId::ROOT].repaint_delay,
+            Duration::from_millis(100)
+        );
+    }
+
+    #[test]
+    fn hidden_window_processes_release_completion_outside_the_render_guard() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.automatic_checks = false;
+        launcher.capabilities = Capabilities::diagnostic();
+        launcher.window_hidden = true;
+        launcher.checking = true;
+        launcher.check_generation = 7;
+        launcher.check_inflight = Some(7);
+        launcher
+            .tx
+            .send(Event::CheckFinished {
+                generation: 7,
+                errors: Vec::new(),
+            })
+            .unwrap();
+
+        let output = run_update(&mut launcher, &ctx, false);
+
+        assert!(!launcher.checking);
+        assert!(launcher.state.last_check.is_some());
+        assert!(launcher.dirty);
+        assert!(output.shapes.is_empty());
+    }
+
+    #[test]
+    fn hidden_window_retries_discovery_outside_the_render_guard() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.automatic_checks = false;
+        launcher.window_hidden = true;
+        launcher.discovery_retry = true;
+        let spawned = Arc::new(AtomicBool::new(false));
+        let spawned_in_worker = Arc::clone(&spawned);
+        launcher.discovery_spawn = Some(Box::new(move |_, _, _| {
+            spawned_in_worker.store(true, Ordering::Relaxed);
+            Ok(())
+        }));
+
+        let output = run_update(&mut launcher, &ctx, false);
+
+        assert!(spawned.load(Ordering::Relaxed));
+        assert!(!launcher.discovery_retry);
+        assert!(launcher.discovery_revision.is_some());
+        assert!(output.shapes.is_empty());
+        assert_eq!(
+            output.viewport_output[&ViewportId::ROOT].repaint_delay,
+            Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn catalog_filter_is_separate_from_window_visibility() {
+        let (mut launcher, _ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.automatic_checks = false;
+        launcher.hidden = true;
+        launcher.state.settings.hidden.insert("filtered-app".into());
+        launcher.window_hidden = true;
+
+        assert!(!launcher.should_render(false));
+        assert_eq!(launcher.next_repaint_delay(false), None);
+
+        launcher.window_hidden = false;
+        assert!(launcher.should_render(false));
+        assert_eq!(
+            launcher.next_repaint_delay(false),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn minimized_window_uses_hidden_scheduling_without_changing_hidden_state() {
+        let (mut launcher, _ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.automatic_checks = false;
+        launcher.window_hidden = false;
+
+        assert_eq!(launcher.next_repaint_delay(true), None);
+        assert_eq!(
+            launcher.next_repaint_delay(false),
+            Some(Duration::from_secs(1))
+        );
+        assert!(!launcher.window_hidden);
+    }
+
+    #[test]
+    fn hidden_catalog_work_polls_every_250_ms() {
+        let (mut launcher, _ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.automatic_checks = false;
+        launcher.window_hidden = true;
+        launcher.checking = true;
+
+        assert_eq!(
+            launcher.next_repaint_delay(false),
+            Some(Duration::from_millis(250))
+        );
+    }
+
+    #[test]
+    fn self_update_work_polls_while_hidden_but_available_candidate_does_not() {
+        let (mut launcher, _ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.automatic_checks = false;
+        launcher.window_hidden = true;
+        let package = update_package("v99.0.0");
+        seed_cached_package(&launcher.data, &package);
+        launcher
+            .self_update
+            .set_test_candidates(Some(package.clone()), None);
+
+        assert!(!launcher.self_update.is_busy());
+        assert_eq!(launcher.next_repaint_delay(false), None);
+
+        assert!(
+            launcher
+                .self_update
+                .prepare(TEST_REPO, &launcher.data, updater::UpdateIntent::Upgrade,)
+                .unwrap()
+        );
+        assert!(launcher.self_update.is_busy());
+        assert_eq!(
+            launcher.next_repaint_delay(false),
+            Some(Duration::from_millis(250))
+        );
+        launcher.self_update.cancel_download();
+    }
+
+    #[test]
+    fn prepared_self_update_is_not_scheduler_work() {
+        let (mut launcher, _ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.automatic_checks = false;
+        launcher.window_hidden = true;
+        let package = update_package("v99.0.0");
+        seed_cached_package(&launcher.data, &package);
+        launcher
+            .self_update
+            .set_test_candidates(Some(package), None);
+        assert!(
+            launcher
+                .self_update
+                .prepare(TEST_REPO, &launcher.data, updater::UpdateIntent::Upgrade)
+                .unwrap()
+        );
+        wait_for_updater_phase(&mut launcher, updater::Phase::Ready);
+
+        assert!(launcher.self_update.is_busy());
+        assert_eq!(launcher.next_repaint_delay(false), None);
+
+        launcher.window_hidden = false;
+        assert_eq!(
+            launcher.next_repaint_delay(false),
+            Some(Duration::from_secs(1))
+        );
+
+        launcher.window_hidden = true;
+        launcher.state.settings.automatic_checks = true;
+        launcher.checked = Instant::now() - Duration::from_secs(719);
+        let before = launcher.checked.elapsed();
+        let delay = launcher.next_repaint_delay(false).unwrap();
+        let after = launcher.checked.elapsed();
+        assert_deadline_delay(delay, Duration::from_secs(720), before, after);
+    }
+
+    #[test]
+    fn hidden_scheduler_uses_the_autosave_deadline() {
+        let (mut launcher, _ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.automatic_checks = false;
+        launcher.window_hidden = true;
+        launcher.dirty = true;
+        launcher.saved = Instant::now() - Duration::from_millis(500);
+        let before = launcher.saved.elapsed();
+
+        let delay = launcher.next_repaint_delay(false).unwrap();
+        let after = launcher.saved.elapsed();
+
+        assert_deadline_delay(delay, Duration::from_millis(750), before, after);
+    }
+
+    #[test]
+    fn hidden_scheduler_uses_the_automatic_check_deadline() {
+        let (mut launcher, _ctx, _temp) = header_fixture("dark");
+        launcher.window_hidden = true;
+        launcher.state.settings.automatic_checks = true;
+        launcher.checked = Instant::now() - Duration::from_secs(719);
+        let before = launcher.checked.elapsed();
+
+        let delay = launcher.next_repaint_delay(false).unwrap();
+        let after = launcher.checked.elapsed();
+
+        assert_deadline_delay(delay, Duration::from_secs(720), before, after);
+    }
+
+    #[test]
+    fn hidden_scheduler_selects_the_nearest_deadline() {
+        let (mut launcher, _ctx, _temp) = header_fixture("dark");
+        launcher.window_hidden = true;
+        launcher.state.settings.automatic_checks = true;
+        launcher.dirty = true;
+        launcher.saved = Instant::now() - Duration::from_millis(500);
+        launcher.checked = Instant::now() - Duration::from_secs(719);
+        let before = launcher.saved.elapsed();
+
+        let delay = launcher.next_repaint_delay(false).unwrap();
+        let after = launcher.saved.elapsed();
+
+        assert_deadline_delay(delay, Duration::from_millis(750), before, after);
+    }
+
+    #[test]
+    fn ready_discovery_retry_wakes_a_hidden_window_immediately() {
+        let (mut launcher, _ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.automatic_checks = false;
+        launcher.window_hidden = true;
+        launcher.discovery_retry = true;
+
+        assert_eq!(launcher.next_repaint_delay(false), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn unavailable_persistence_does_not_schedule_dirty_autosaves() {
+        let (mut launcher, _ctx, _temp) = header_fixture("dark");
+        launcher.capabilities = Capabilities::diagnostic();
+        launcher.state.settings.automatic_checks = false;
+        launcher.window_hidden = true;
+        launcher.dirty = true;
+        launcher.saved = Instant::now() - Duration::from_secs(5);
+
+        assert_eq!(launcher.next_repaint_delay(false), None);
+        launcher.autosave_if_due();
+        assert!(launcher.dirty);
+    }
+
+    #[test]
+    fn failed_autosave_keeps_dirty_state_and_retries_after_750_ms() {
+        let (mut launcher, _ctx, temp) = header_fixture("dark");
+        launcher.state.settings.automatic_checks = false;
+        launcher.window_hidden = true;
+        launcher.dirty = true;
+        launcher.saved = Instant::now() - Duration::from_millis(800);
+        let blocked = temp.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        launcher.data = blocked;
+
+        launcher.autosave_if_due();
+
+        assert!(launcher.dirty);
+        assert!(launcher.toast.as_ref().is_some_and(|(_, error, _)| *error));
+        let before = launcher.saved.elapsed();
+        let delay = launcher.next_repaint_delay(false).unwrap();
+        let after = launcher.saved.elapsed();
+        assert_deadline_delay(delay, Duration::from_millis(750), before, after);
+    }
+
+    #[test]
+    fn save_without_persistence_keeps_dirty_state_and_the_saved_clock() {
+        let (mut launcher, _ctx, _temp) = header_fixture("dark");
+        launcher.capabilities = Capabilities::diagnostic();
+        launcher.dirty = true;
+        launcher.saved = Instant::now() - Duration::from_secs(5);
+        let saved = launcher.saved;
+
+        assert!(launcher.save_now());
+        assert!(launcher.dirty);
+        assert_eq!(launcher.saved, saved);
+    }
+
+    #[test]
+    fn background_fallback_clears_hidden_state_without_show_commands() {
+        for (desktop_available, diagnostic) in [(false, false), (true, true), (false, true)] {
+            let (mut launcher, ctx, _temp) = header_fixture("dark");
+            launcher.options.background = true;
+            launcher.options.smoke = diagnostic;
+            launcher.window_hidden = true;
+
+            let output = ctx.run(header_input(Vec::new()), |ctx| {
+                launcher.apply_background_mode(ctx, desktop_available);
+            });
+            let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+
+            assert!(!launcher.window_hidden);
+            assert!(!launcher.options.background);
+            assert!(commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn first_close_to_tray_shows_the_hint_without_hiding() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.close_to_tray = true;
+        launcher.window_hidden = false;
+
+        let output = ctx.run(close_request_input(), |ctx| {
+            launcher.handle_close_request(ctx, true);
+        });
+        let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+
+        assert!(matches!(launcher.dialog, Some(Dialog::TrayHint)));
+        assert!(!launcher.window_hidden);
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::CancelClose))
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Visible(false)))
+        );
+    }
+
+    #[test]
+    fn tray_hint_done_persists_dismissal_and_hides_the_window() {
+        let (mut launcher, ctx, temp) = header_fixture("dark");
+        launcher.dialog = Some(Dialog::TrayHint);
+        launcher.window_hidden = false;
+        let output = render_dialog(&mut launcher, &ctx);
+        let clicked = click_dialog_text(&mut launcher, &ctx, &output, "DONE", 600.0);
+        let commands = &clicked.viewport_output[&ViewportId::ROOT].commands;
+
+        assert!(launcher.dialog.is_none());
+        assert!(launcher.window_hidden);
+        assert!(
+            launcher
+                .state
+                .settings
+                .dismissed_notices
+                .contains("tray-hint")
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Visible(false)))
+        );
+        let saved = State::load(temp.path()).unwrap();
+        assert!(saved.settings.dismissed_notices.contains("tray-hint"));
+    }
+
+    const TEST_REPO: &str = "owner/launcher";
+    const TEST_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn test_asset(tag: &str, name: &str) -> model::Asset {
+        model::Asset {
+            name: name.into(),
+            url: format!("https://github.com/{TEST_REPO}/releases/download/{tag}/{name}"),
+            size: 3,
+            sha256: Some(TEST_SHA256.into()),
+        }
+    }
+
+    fn test_release(tag: &str, asset: model::Asset) -> Release {
+        Release {
+            tag: tag.into(),
+            notes: String::new(),
+            published_at: String::new(),
+            url: String::new(),
+            prerelease: false,
+            assets: vec![asset],
+        }
+    }
+
+    fn update_package(tag: &str) -> updater::SelectedPackage {
+        let version = tag.strip_prefix('v').unwrap_or(tag);
+        let name = format!("xinghe-launcher-windows-x64-{version}.msi");
+        let asset = test_asset(tag, &name);
+        updater::SelectedPackage {
+            release: test_release(tag, asset.clone()),
+            asset,
+        }
+    }
+
+    fn rollback_package(tag: &str) -> updater::SelectedPackage {
+        let version = tag.strip_prefix('v').unwrap_or(tag);
+        let name = format!("xinghe-launcher-windows-x64-{version}-rollback.msi");
+        let asset = test_asset(tag, &name);
+        updater::SelectedPackage {
+            release: test_release(tag, asset.clone()),
+            asset,
+        }
+    }
+
+    fn has_rendered_text(output: &FullOutput, label: &str) -> bool {
+        output.shapes.iter().any(|clipped| match &clipped.shape {
+            Shape::Text(text) => text.galley.job.text == label,
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn settings_shows_rollback_only_for_previous_stable_candidate() {
+        for (update, rollback, visible) in [
+            (
+                Some(update_package("v0.13.8")),
+                Some(rollback_package("v0.13.6")),
+                true,
+            ),
+            (Some(update_package("v0.13.8")), None, false),
+            (None, Some(rollback_package("v0.13.6")), true),
+            (None, None, false),
+        ] {
+            let (mut launcher, ctx, _temp) = header_fixture("dark");
+            launcher.self_update.set_test_candidates(update, rollback);
+            launcher.dialog = Some(Dialog::Settings);
+            let output = render_settings_dialog(&mut launcher, &ctx);
+
+            let rendered: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                has_rendered_text(&output, "Rollback to v0.13.6"),
+                visible,
+                "rollback visibility must require an available N-1 candidate; rendered: {rendered:?}"
+            );
+        }
+    }
+
+    fn render_dialog(launcher: &mut Launcher, ctx: &Context) -> FullOutput {
+        let _ = ctx.run(header_input(Vec::new()), |ctx| launcher.dialogs(ctx));
+        ctx.run(header_input(Vec::new()), |ctx| launcher.dialogs(ctx))
+    }
+
+    fn settings_input() -> RawInput {
+        let mut input = header_input(Vec::new());
+        input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 1200.0)));
+        input
+    }
+
+    fn render_settings_dialog(launcher: &mut Launcher, ctx: &Context) -> FullOutput {
+        let _ = ctx.run(settings_input(), |ctx| launcher.dialogs(ctx));
+        ctx.run(settings_input(), |ctx| launcher.dialogs(ctx))
+    }
+
+    #[test]
+    fn settings_exposes_diagnostics_controls_and_logger_status() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.dialog = Some(Dialog::Settings);
+
+        let output = render_settings_dialog(&mut launcher, &ctx);
+        let rendered: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        for label in [
+            "Diagnostics",
+            "Logging unavailable",
+            "COPY DIAGNOSTICS",
+            "OPEN LOG FOLDER",
+        ] {
+            assert!(
+                has_rendered_text(&output, label),
+                "Settings is missing {label}; rendered: {rendered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_copy_diagnostics_respects_external_action_capabilities() {
+        let (mut launcher, ctx, temp) = header_fixture("dark");
+        launcher.capabilities = Capabilities::diagnostic();
+        launcher.dialog = Some(Dialog::Settings);
+        let output = render_settings_dialog(&mut launcher, &ctx);
+
+        let _ = click_dialog_text(&mut launcher, &ctx, &output, "COPY DIAGNOSTICS", 1200.0);
+
+        let (text, error, _) = launcher.toast.expect("Copy diagnostics showed no outcome");
+        assert!(error);
+        assert!(
+            text.contains("external-process actions are disabled"),
+            "{text}"
+        );
+        assert!(!temp.path().join("diagnostics").exists());
+    }
+
+    #[test]
+    fn settings_open_log_folder_uses_existing_open_path_guard() {
+        let (mut launcher, ctx, temp) = header_fixture("dark");
+        launcher.capabilities = Capabilities::diagnostic();
+        launcher.dialog = Some(Dialog::Settings);
+        let output = render_settings_dialog(&mut launcher, &ctx);
+
+        let _ = click_dialog_text(&mut launcher, &ctx, &output, "OPEN LOG FOLDER", 1200.0);
+
+        let (text, error, _) = launcher.toast.expect("Open log folder showed no outcome");
+        assert!(error);
+        assert!(
+            text.contains("external-process actions are disabled"),
+            "{text}"
+        );
+        assert!(!temp.path().join("logs").exists());
+    }
+
+    #[test]
+    fn diagnostics_status_text_reports_runtime_logger_error_when_initialized() {
+        let status = diagnostics::LoggerStatus {
+            initialized: true,
+            log_dir: Some(PathBuf::from("logs")),
+            last_error: Some("log write failed: disk full".to_owned()),
+        };
+
+        let rendered = diagnostics_status_text(&status);
+        assert!(
+            rendered.contains("Logging error"),
+            "runtime logger failure rendered without an error label: {rendered}"
+        );
+        assert!(
+            rendered.contains("log write failed: disk full"),
+            "missing runtime logger error: {rendered}"
+        );
+        assert!(
+            !rendered.contains("Logging active"),
+            "runtime logger failure rendered as active: {rendered}"
+        );
+    }
+
+    #[test]
+    fn settings_diagnostics_status_reports_init_errors_and_log_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let blocked = temp.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let valid = temp.path().join("valid");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ui::tests::settings_diagnostics_status_child",
+                "--nocapture",
+            ])
+            .env("XINGHE_TASK8_UI_STATUS_CHILD", "1")
+            .env("XINGHE_TASK8_UI_STATUS_BLOCKED", &blocked)
+            .env("XINGHE_TASK8_UI_STATUS_VALID", &valid)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "status child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn settings_diagnostics_status_child() {
+        if std::env::var_os("XINGHE_TASK8_UI_STATUS_CHILD").is_none() {
+            return;
+        }
+        let blocked = PathBuf::from(std::env::var_os("XINGHE_TASK8_UI_STATUS_BLOCKED").unwrap());
+        let valid = PathBuf::from(std::env::var_os("XINGHE_TASK8_UI_STATUS_VALID").unwrap());
+        let error = diagnostics::init(&blocked).unwrap_err();
+
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.dialog = Some(Dialog::Settings);
+        assert_eq!(launcher.diagnostics_log_dir(), launcher.data.join("logs"));
+        let output = render_settings_dialog(&mut launcher, &ctx);
+        let rendered = rendered_settings_text(&output);
+        assert!(rendered.contains("Logging unavailable"), "{rendered}");
+        assert!(
+            rendered.contains(&error),
+            "missing logger error: {rendered}"
+        );
+
+        let status = diagnostics::init(&valid).unwrap();
+        let log_dir = status.log_dir.clone().unwrap();
+        assert_eq!(launcher.diagnostics_log_dir(), log_dir);
+        let output = render_settings_dialog(&mut launcher, &ctx);
+        let rendered = rendered_settings_text(&output);
+        assert!(rendered.contains("Logging active"), "{rendered}");
+        assert!(
+            rendered.contains(&log_dir.display().to_string()),
+            "missing logger directory: {rendered}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_export_toast_reports_all_save_and_clipboard_combinations() {
+        let saved = Some(PathBuf::from("diagnostics/diagnostics-test.txt"));
+        for (name, result, expect_error, expected_facts) in [
+            (
+                "full success",
+                diagnostics::ExportResult {
+                    snapshot_path: saved.clone(),
+                    copied: true,
+                    error: None,
+                },
+                false,
+                &["copied", "saved"][..],
+            ),
+            (
+                "save failure and clipboard success",
+                diagnostics::ExportResult {
+                    snapshot_path: None,
+                    copied: true,
+                    error: Some("save failed: disk full".into()),
+                },
+                true,
+                &["copied", "could not be saved", "disk full"][..],
+            ),
+            (
+                "save success and clipboard failure",
+                diagnostics::ExportResult {
+                    snapshot_path: saved.clone(),
+                    copied: false,
+                    error: Some("clipboard failed: unavailable".into()),
+                },
+                true,
+                &["saved", "could not be copied", "unavailable"][..],
+            ),
+            (
+                "both failures",
+                diagnostics::ExportResult {
+                    snapshot_path: None,
+                    copied: false,
+                    error: Some("save failed: disk full; clipboard failed: unavailable".into()),
+                },
+                true,
+                &["could not be copied or saved", "disk full", "unavailable"][..],
+            ),
+        ] {
+            let (mut launcher, _ctx, _temp) = header_fixture("dark");
+            launcher.handle_diagnostics_export(result);
+            let (text, error, _) = launcher.toast.unwrap();
+            assert_eq!(error, expect_error, "{name}: {text}");
+            for fact in expected_facts {
+                assert!(text.contains(fact), "{name} is missing {fact}: {text}");
+            }
+            if expect_error {
+                assert!(
+                    !text.contains("success"),
+                    "{name} falsely claims success: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_snapshot_projects_current_in_memory_state_and_log_tail() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = State::default();
+        state.settings.theme = "dark".into();
+        state.settings.language = "zh-CN".into();
+        state.settings.automatic_checks = false;
+        state.settings.close_to_tray = false;
+        state
+            .settings
+            .tracks
+            .insert(model::LAUNCHER_ID.into(), "beta".into());
+        state.last_check = Some(1_700_000_000);
+        state.pending_msi_removals.insert("first-app".into());
+        state.pending_msi_removals.insert("second-app".into());
+        let mut launcher = m1_launcher_fixture(state, temp.path().to_path_buf());
+        let package = update_package("v0.13.8");
+        seed_cached_package(&launcher.data, &package);
+        launcher
+            .self_update
+            .set_test_candidates(Some(package), None);
+        assert!(
+            launcher
+                .self_update
+                .prepare(TEST_REPO, &launcher.data, updater::UpdateIntent::Upgrade)
+                .unwrap()
+        );
+        wait_for_updater_phase(&mut launcher, updater::Phase::Ready);
+        std::fs::create_dir_all(launcher.data.join("logs")).unwrap();
+        std::fs::write(launcher.data.join("logs/launcher.log"), b"first\nlast\n").unwrap();
+
+        let snapshot = launcher.diagnostics_snapshot();
+
+        assert_eq!(snapshot.app_version, env!("CARGO_PKG_VERSION"));
+        assert!(snapshot.os.contains(std::env::consts::OS));
+        assert_eq!(snapshot.architecture, std::env::consts::ARCH);
+        assert_eq!(
+            snapshot.settings,
+            "theme=dark; language=zh-CN; automatic_checks=false; track=beta; close_to_tray=false"
+        );
+        assert!(!snapshot.settings.contains("install_dir"));
+        assert_eq!(snapshot.updater_intent, "Upgrade");
+        assert_eq!(snapshot.updater_phase, "Ready");
+        assert_eq!(
+            snapshot.updater_status,
+            "Update downloaded. Restart to install it."
+        );
+        assert_eq!(snapshot.updater_tag, "v0.13.8");
+        assert_eq!(snapshot.last_check, "2023-11-14T22:13:20Z");
+        assert_eq!(snapshot.pending_msi_removals, "2");
+        assert_eq!(snapshot.log_tail, "first\nlast\n");
+    }
+
+    fn rendered_settings_text(output: &FullOutput) -> String {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn click_dialog_text(
+        launcher: &mut Launcher,
+        ctx: &Context,
+        output: &FullOutput,
+        label: &str,
+        screen_height: f32,
+    ) -> FullOutput {
+        let pos = rendered_text_center(output, label);
+        let mut pressed = pointer_frame(pos, true);
+        let mut released = pointer_frame(pos, false);
+        for input in [&mut pressed, &mut released] {
+            input.screen_rect = Some(Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(1100.0, screen_height),
+            ));
+        }
+        let _ = ctx.run(pressed, |ctx| launcher.dialogs(ctx));
+        ctx.run(released, |ctx| launcher.dialogs(ctx))
+    }
+
+    fn render_banner(launcher: &mut Launcher, ctx: &Context) -> FullOutput {
+        ctx.run(header_input(Vec::new()), |ctx| {
+            CentralPanel::default().show(ctx, |ui| launcher.banner(ui));
+        })
+    }
+
+    fn wait_for_updater_phase(launcher: &mut Launcher, phase: updater::Phase) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = launcher.self_update.tick();
+            if launcher.self_update.phase() == phase {
+                return;
+            }
+            assert!(Instant::now() < deadline, "updater did not reach {phase:?}");
+            std::thread::yield_now();
+        }
+    }
+
+    fn block_updater_cache_directory(launcher: &Launcher) {
+        std::fs::write(launcher.data.join("updates"), b"not a directory").unwrap();
+    }
+
+    fn cached_package_path(data: &Path, package: &updater::SelectedPackage) -> PathBuf {
+        let mut hash = Sha256::new();
+        for field in [
+            TEST_REPO,
+            package.release.tag.as_str(),
+            package.asset.url.as_str(),
+            package.asset.name.as_str(),
+        ] {
+            hash.update((field.len() as u64).to_le_bytes());
+            hash.update(field.as_bytes());
+        }
+        let digest = package.asset.sha256.as_deref().unwrap();
+        hash.update([1_u8]);
+        hash.update((digest.len() as u64).to_le_bytes());
+        hash.update(digest.as_bytes());
+        data.join("updates")
+            .join(format!("{:x}.msi", hash.finalize()))
+    }
+
+    fn seed_cached_package(data: &Path, package: &updater::SelectedPackage) {
+        let path = cached_package_path(data, package);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"abc").unwrap();
+    }
+
+    #[test]
+    fn rollback_confirmation_can_be_cancelled_without_preparing() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.dialog = Some(Dialog::Rollback("v0.13.6".into()));
+        let output = render_dialog(&mut launcher, &ctx);
+        let _ = click_dialog_text(&mut launcher, &ctx, &output, "Cancel", 600.0);
+
+        assert!(launcher.dialog.is_none());
+        assert_eq!(launcher.self_update.intent(), None);
+        assert_eq!(launcher.self_update.phase(), updater::Phase::Idle);
+        assert!(launcher.self_update.verified_download_path().is_none());
+    }
+
+    #[test]
+    fn settings_rollback_opens_confirmation() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher
+            .self_update
+            .set_test_candidates(None, Some(rollback_package("v0.13.6")));
+        launcher.dialog = Some(Dialog::Settings);
+        let output = render_settings_dialog(&mut launcher, &ctx);
+        let _ = click_dialog_text(&mut launcher, &ctx, &output, "Rollback to v0.13.6", 1200.0);
+
+        assert!(matches!(
+            launcher.dialog,
+            Some(Dialog::Rollback(tag)) if tag == "v0.13.6"
+        ));
+    }
+
+    #[test]
+    fn rollback_confirmation_describes_safety_and_starts_rollback_download() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.self_update_repo = TEST_REPO.into();
+        block_updater_cache_directory(&launcher);
+        launcher.self_update.set_test_candidates(
+            Some(update_package("v0.13.8")),
+            Some(rollback_package("v0.13.6")),
+        );
+        launcher.dialog = Some(Dialog::Rollback("v0.13.6".into()));
+        let output = render_dialog(&mut launcher, &ctx);
+
+        for text in [
+            "Roll back to v0.13.6?",
+            "This rolls back only to the immediately previous stable release (N-1).",
+            "Your preferences, state, and user apps will be preserved.",
+            "Rollback is not automatic.",
+            "The rollback MSI will be downloaded and verified with SHA-256 before installation.",
+        ] {
+            assert!(
+                has_rendered_text(&output, text),
+                "missing safety copy: {text}"
+            );
+        }
+        let _ = click_dialog_text(&mut launcher, &ctx, &output, "Confirm rollback", 600.0);
+
+        assert!(launcher.dialog.is_none());
+        assert_eq!(
+            launcher.self_update.intent(),
+            Some(updater::UpdateIntent::Rollback)
+        );
+        assert_eq!(launcher.self_update.intent_tag(), Some("v0.13.6"));
+        assert_eq!(launcher.self_update.phase(), updater::Phase::Downloading);
+
+        let banner = render_banner(&mut launcher, &ctx);
+        assert!(has_rendered_text(&banner, "ROLLBACK"));
+        assert!(has_rendered_text(&banner, "Download rollback"));
+        let action = rendered_text_center(&banner, "Download rollback");
+        let dismiss = action + vec2(108.0, 0.0);
+        for pressed in [true, false] {
+            let _ = ctx.run(pointer_frame(dismiss, pressed), |ctx| {
+                CentralPanel::default().show(ctx, |ui| launcher.banner(ui));
+            });
+        }
+        for pressed in [true, false] {
+            let _ = ctx.run(pointer_frame(action, pressed), |ctx| {
+                CentralPanel::default().show(ctx, |ui| launcher.banner(ui));
+            });
+        }
+        assert!(
+            !launcher
+                .state
+                .settings
+                .dismissed_notices
+                .contains("welcome")
+        );
+        assert!(launcher.dialog.is_none());
+        assert_eq!(
+            launcher.self_update.intent(),
+            Some(updater::UpdateIntent::Rollback)
+        );
+    }
+
+    #[test]
+    fn failed_rollback_banner_survives_welcome_dismissal() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher
+            .state
+            .settings
+            .dismissed_notices
+            .insert("welcome".into());
+        launcher.state.settings.self_update_repo = TEST_REPO.into();
+        block_updater_cache_directory(&launcher);
+        launcher
+            .self_update
+            .set_test_candidates(None, Some(rollback_package("v0.13.6")));
+        launcher
+            .self_update
+            .prepare(TEST_REPO, &launcher.data, updater::UpdateIntent::Rollback)
+            .unwrap();
+        wait_for_updater_phase(&mut launcher, updater::Phase::Failed);
+
+        assert_eq!(
+            launcher.self_update.intent(),
+            Some(updater::UpdateIntent::Rollback)
+        );
+        let banner = render_banner(&mut launcher, &ctx);
+        assert!(has_rendered_text(&banner, "ROLLBACK"));
+        assert!(has_rendered_text(&banner, "Retry rollback"));
+    }
+
+    #[test]
+    fn dismissed_failed_normal_banner_hides_after_dismissal() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher
+            .state
+            .settings
+            .dismissed_notices
+            .insert("welcome".into());
+        launcher.state.settings.self_update_repo = TEST_REPO.into();
+        block_updater_cache_directory(&launcher);
+        launcher
+            .self_update
+            .set_test_candidates(Some(update_package("v0.13.8")), None);
+        launcher
+            .self_update
+            .prepare(TEST_REPO, &launcher.data, updater::UpdateIntent::Upgrade)
+            .unwrap();
+        wait_for_updater_phase(&mut launcher, updater::Phase::Failed);
+
+        assert_eq!(
+            launcher.self_update.intent(),
+            Some(updater::UpdateIntent::Upgrade)
+        );
+        let banner = render_banner(&mut launcher, &ctx);
+        assert!(has_rendered_text(&banner, "RETRY DOWNLOAD"));
+        let dismiss = rendered_text_center(&banner, "RETRY DOWNLOAD") + vec2(108.0, 0.0);
+        for pressed in [true, false] {
+            let _ = ctx.run(pointer_frame(dismiss, pressed), |ctx| {
+                CentralPanel::default().show(ctx, |ui| launcher.banner(ui));
+            });
+        }
+
+        assert!(!launcher.self_update.has_update());
+        assert_eq!(
+            launcher.self_update.intent(),
+            Some(updater::UpdateIntent::Upgrade)
+        );
+        assert!(
+            launcher
+                .state
+                .settings
+                .dismissed_notices
+                .contains("welcome")
+        );
+        let banner = render_banner(&mut launcher, &ctx);
+        let rendered: Vec<_> = banner
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rendered.is_empty(),
+            "dismissed failed Normal update must leave the banner hidden; rendered: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn prepared_rollback_banner_blocks_other_actions() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        launcher.state.settings.self_update_repo = TEST_REPO.into();
+        let rollback = rollback_package("v0.13.6");
+        seed_cached_package(&launcher.data, &rollback);
+        launcher
+            .self_update
+            .set_test_candidates(Some(update_package("v0.13.8")), Some(rollback));
+        launcher
+            .self_update
+            .prepare(TEST_REPO, &launcher.data, updater::UpdateIntent::Rollback)
+            .unwrap();
+        wait_for_updater_phase(&mut launcher, updater::Phase::Ready);
+
+        assert!(launcher.self_update.is_busy());
+        assert!(
+            !launcher
+                .self_update
+                .can_prepare(updater::UpdateIntent::Upgrade)
+        );
+        assert!(
+            !launcher
+                .self_update
+                .can_prepare(updater::UpdateIntent::Rollback)
+        );
+        launcher.dialog = Some(Dialog::Settings);
+        let settings = render_settings_dialog(&mut launcher, &ctx);
+        assert!(!has_rendered_text(&settings, "Rollback to v0.13.6"));
+        launcher.dialog = None;
+
+        let banner = render_banner(&mut launcher, &ctx);
+        assert!(has_rendered_text(&banner, "ROLLBACK"));
+        assert!(has_rendered_text(&banner, "Restart to roll back"));
+        let action = rendered_text_center(&banner, "Restart to roll back");
+        let dismiss = action + vec2(108.0, 0.0);
+        for pressed in [true, false] {
+            let _ = ctx.run(pointer_frame(dismiss, pressed), |ctx| {
+                CentralPanel::default().show(ctx, |ui| launcher.banner(ui));
+            });
+        }
+        assert!(
+            !launcher
+                .state
+                .settings
+                .dismissed_notices
+                .contains("welcome")
+        );
+        assert_eq!(
+            launcher.self_update.intent(),
+            Some(updater::UpdateIntent::Rollback)
+        );
+    }
+
+    #[test]
+    fn quit_cancels_updater_download_and_catalog_jobs() {
+        let (mut launcher, ctx, _temp) = header_fixture("dark");
+        let catalog_control = Arc::new(TransferControl::default());
+        launcher.jobs.insert(
+            "catalog-app".into(),
+            Job {
+                control: Arc::clone(&catalog_control),
+                downloaded: 0,
+                total: 0,
+                phase: "Downloading".into(),
+                cancellable: true,
+            },
+        );
+        launcher.state.settings.self_update_repo = TEST_REPO.into();
+        block_updater_cache_directory(&launcher);
+        launcher
+            .self_update
+            .set_test_candidates(None, Some(rollback_package("v0.13.6")));
+        launcher
+            .self_update
+            .prepare(TEST_REPO, &launcher.data, updater::UpdateIntent::Rollback)
+            .unwrap();
+
+        let output = ctx.run(header_input(Vec::new()), |ctx| launcher.quit(ctx));
+        assert!(launcher.exit);
+        assert!(catalog_control.cancelled.load(Ordering::Relaxed));
+        assert!(
+            output.viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Close))
+        );
+        wait_for_updater_phase(&mut launcher, updater::Phase::Failed);
+        assert_eq!(launcher.self_update.status, "Download cancelled.");
     }
 
     #[test]

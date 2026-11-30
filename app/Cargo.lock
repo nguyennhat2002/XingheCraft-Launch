@@ -4568,12 +4568,14 @@ dependencies = [
 
 [[package]]
 name = "xinghe-launcher"
-version = "0.13.7"
+version = "0.13.8"
 dependencies = [
+ "arboard",
  "chrono",
  "eframe",
  "egui",
  "image",
+ "log",
  "open",
  "reqwest",
  "rfd",

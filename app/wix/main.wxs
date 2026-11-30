@@ -23,10 +23,11 @@
             Id="XingheAppIcon"
             SourceFile="$(var.CargoTargetDir)\..\assets\images\xinghe-logo-blue.ico" />
         <Property Id="ARPPRODUCTICON" Value="XingheAppIcon" />
-        <MajorUpgrade
-            Schedule="afterInstallInitialize"
-            MigrateFeatures="yes"
-            DowngradeErrorMessage="A newer version of [ProductName] is already installed. Setup will now exit." />
+        <?ifdef AllowDowngrades ?>
+            <MajorUpgrade Schedule="afterInstallInitialize" MigrateFeatures="yes" AllowDowngrades="yes" />
+        <?else ?>
+            <MajorUpgrade Schedule="afterInstallInitialize" MigrateFeatures="yes" DowngradeErrorMessage="A newer version of [ProductName] is already installed. Setup will now exit." />
+        <?endif ?>
         <Media Id="1" Cabinet="media1.cab" EmbedCab="yes" DiskPrompt="CD-ROM #1" />
         <Property Id="DiskPrompt" Value="Xinghe Launcher Installation" />
         <Property Id="WIXUI_INSTALLDIR" Value="APPLICATIONFOLDER" />

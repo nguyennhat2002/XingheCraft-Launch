@@ -76,15 +76,19 @@ fn activate_existing_with(
         return Err("Activation retry delay must be greater than zero.".into());
     }
     let started = now();
+    log::info!(target: "desktop", "ipc_activation_started message={message}");
     loop {
         if let Some(window) = find()
             && send(window, message)
         {
+            log::info!(target: "desktop", "ipc_activation_succeeded message={message}");
             return Ok(());
         }
         let elapsed = now().saturating_duration_since(started);
         if elapsed >= policy.timeout {
-            return Err("Could not activate the existing Xinghe Launcher window.".into());
+            let error = "Could not activate the existing Xinghe Launcher window.".to_owned();
+            log::warn!(target: "desktop", "ipc_activation_failed message={message} error={error}");
+            return Err(error);
         }
         sleep(policy.retry_delay.min(policy.timeout - elapsed));
     }
@@ -195,10 +199,12 @@ unsafe extern "system" fn ipc_window_proc(
                 let sender = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut IpcSender;
                 if !sender.is_null() {
                     if message == WM_APP_QUIT {
+                        log::info!(target: "desktop", "ipc_quit_received");
                         (*sender).quit_requested.store(true, Ordering::Release);
                         let _ = (*sender).events.send(DesktopEvent::Quit);
                         request_main_window_close();
                     } else {
+                        log::info!(target: "desktop", "ipc_show_received");
                         (*sender).show_requested.store(true, Ordering::Release);
                         let _ = (*sender).events.send(DesktopEvent::Show);
                         focus_main_window();
@@ -621,6 +627,7 @@ fn activate_legacy_window() -> bool {
         ShowWindow(window.window, SW_RESTORE);
         SetForegroundWindow(window.window);
     }
+    log::info!(target: "desktop", "legacy_instance_activated");
     true
 }
 
@@ -667,6 +674,9 @@ fn terminate_hidden_legacy_instances() -> Result<usize, String> {
             CloseHandle(handle);
         }
     }
+    if stopped > 0 {
+        log::warn!(target: "desktop", "legacy_instance_takeover stopped={stopped}");
+    }
     Ok(stopped)
 }
 
@@ -704,6 +714,18 @@ pub fn icon_rgba() -> Vec<u8> {
         pixels[start..start + source.len()].copy_from_slice(source);
     }
     pixels
+}
+
+fn dispatch_menu_event(ctx: &Context, tx: &Sender<DesktopEvent>, id: &str) {
+    let event = match id {
+        "check" => DesktopEvent::Check,
+        "settings" => DesktopEvent::Settings,
+        "quit" => DesktopEvent::Quit,
+        _ => DesktopEvent::Show,
+    };
+    log::info!(target: "desktop", "tray_action action={event:?}");
+    let _ = tx.send(event);
+    ctx.request_repaint();
 }
 
 impl Desktop {
@@ -744,17 +766,7 @@ impl Desktop {
         let t = tx.clone();
         let c = ctx.clone();
         MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-            let event = match e.id.as_ref() {
-                "check" => DesktopEvent::Check,
-                "settings" => DesktopEvent::Settings,
-                "quit" => DesktopEvent::Quit,
-                _ => DesktopEvent::Show,
-            };
-            c.send_viewport_cmd(ViewportCommand::Visible(true));
-            c.send_viewport_cmd(ViewportCommand::Minimized(false));
-            c.send_viewport_cmd(ViewportCommand::Focus);
-            let _ = t.send(event);
-            c.request_repaint();
+            dispatch_menu_event(&c, &t, e.id.as_ref());
         }));
         let c = ctx.clone();
         TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
@@ -766,6 +778,7 @@ impl Desktop {
                     ..
                 }
             ) {
+                log::info!(target: "desktop", "tray_show_requested");
                 c.send_viewport_cmd(ViewportCommand::Visible(true));
                 c.send_viewport_cmd(ViewportCommand::Minimized(false));
                 c.send_viewport_cmd(ViewportCommand::Focus);
@@ -870,6 +883,7 @@ unsafe extern "system" {
 #[cfg(windows)]
 impl Instance {
     pub fn request_quit() -> Result<(), String> {
+        log::info!(target: "desktop", "ipc_quit_send_requested");
         activate_existing(WM_APP_QUIT)
     }
 
@@ -881,24 +895,29 @@ impl Instance {
         }
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if handle.is_null() {
-            return Err(std::io::Error::last_os_error().to_string());
+            let error = std::io::Error::last_os_error().to_string();
+            log::error!(target: "desktop", "singleton_acquire_failed error={error}");
+            return Err(error);
         }
         if unsafe { GetLastError() } == 183 {
             // This is only our duplicate handle, never the old process's owning handle.
             unsafe {
                 CloseHandle(handle);
             }
+            log::info!(target: "desktop", "singleton_existing_detected");
             return Ok(None);
         }
         let (ipc, ipc_events) = match IpcWindow::new() {
             Ok(ipc) => ipc,
             Err(error) => {
+                log::error!(target: "desktop", "ipc_window_create_failed error={error}");
                 unsafe {
                     CloseHandle(handle);
                 }
                 return Err(error);
             }
         };
+        log::info!(target: "desktop", "singleton_acquired");
         Ok(Some((
             Self {
                 handle,
@@ -914,34 +933,40 @@ impl Instance {
         match Self::try_acquire()? {
             Some(instance) => Ok(Some(instance)),
             None => match activate() {
-                Ok(()) => Ok(None),
-                Err(error) => match Self::try_acquire()? {
-                    Some(instance) => Ok(Some(instance)),
-                    None => {
-                        if activate_legacy_window() {
-                            return Ok(None);
+                Ok(()) => {
+                    log::info!(target: "desktop", "existing_instance_activated");
+                    Ok(None)
+                }
+                Err(error) => {
+                    log::warn!(target: "desktop", "singleton_activation_failed error={error}");
+                    match Self::try_acquire()? {
+                        Some(instance) => Ok(Some(instance)),
+                        None => {
+                            if activate_legacy_window() {
+                                return Ok(None);
+                            }
+                            let stopped = terminate_hidden_legacy_instances()
+                                .map_err(|takeover| format!("{error} {takeover}"))?;
+                            if stopped == 0 {
+                                return match Self::try_acquire()? {
+                                    Some(instance) => Ok(Some(instance)),
+                                    None => Err(error),
+                                };
+                            }
+                            wait_for_instance(
+                                MutexWaitPolicy {
+                                    retry_delay: std::time::Duration::from_millis(50),
+                                    timeout: std::time::Duration::from_secs(5),
+                                },
+                                Self::try_acquire,
+                                std::time::Instant::now,
+                                std::thread::sleep,
+                            )
+                            .map(Some)
+                            .map_err(|wait| format!("{error} {wait}"))
                         }
-                        let stopped = terminate_hidden_legacy_instances()
-                            .map_err(|takeover| format!("{error} {takeover}"))?;
-                        if stopped == 0 {
-                            return match Self::try_acquire()? {
-                                Some(instance) => Ok(Some(instance)),
-                                None => Err(error),
-                            };
-                        }
-                        wait_for_instance(
-                            MutexWaitPolicy {
-                                retry_delay: std::time::Duration::from_millis(50),
-                                timeout: std::time::Duration::from_secs(5),
-                            },
-                            Self::try_acquire,
-                            std::time::Instant::now,
-                            std::thread::sleep,
-                        )
-                        .map(Some)
-                        .map_err(|wait| format!("{error} {wait}"))
                     }
-                },
+                }
             },
         }
     }
@@ -964,14 +989,19 @@ impl Instance {
     }
 
     pub fn acquire_after_update() -> Result<(Self, IpcEvents), String> {
+        log::info!(target: "desktop", "singleton_wait_started mode=after_update");
         match wait_for_instance(
             MutexWaitPolicy::default(),
             Self::try_acquire,
             std::time::Instant::now,
             std::thread::sleep,
         ) {
-            Ok(instance) => Ok(instance),
+            Ok(instance) => {
+                log::info!(target: "desktop", "singleton_wait_succeeded mode=after_update");
+                Ok(instance)
+            }
             Err(wait_error) => {
+                log::warn!(target: "desktop", "singleton_wait_failed mode=after_update error={wait_error}");
                 let stopped = terminate_hidden_legacy_instances()
                     .map_err(|takeover| format!("{wait_error} {takeover}"))?;
                 if stopped == 0 {
@@ -995,6 +1025,7 @@ impl Instance {
 #[cfg(windows)]
 impl Drop for Instance {
     fn drop(&mut self) {
+        log::info!(target: "desktop", "singleton_released");
         if let Some(ipc) = self.ipc.take() {
             drop(ipc);
         }
@@ -1016,6 +1047,36 @@ mod tests {
         MutexWaitPolicy {
             retry_delay: Duration::from_millis(100),
             timeout: Duration::from_millis(timeout_ms),
+        }
+    }
+
+    #[test]
+    fn tray_menu_dispatch_maps_actions_without_viewport_commands() {
+        for (id, expected) in [
+            ("show", DesktopEvent::Show),
+            ("check", DesktopEvent::Check),
+            ("settings", DesktopEvent::Settings),
+            ("quit", DesktopEvent::Quit),
+            ("unknown", DesktopEvent::Show),
+        ] {
+            let ctx = Context::default();
+            let (tx, rx) = mpsc::channel();
+            let input = eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::pos2(0.0, 0.0),
+                    eframe::egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+
+            let output = ctx.run(input, |ctx| dispatch_menu_event(ctx, &tx, id));
+
+            assert_eq!(rx.try_recv().unwrap(), expected);
+            assert!(
+                output.viewport_output[&eframe::egui::ViewportId::ROOT]
+                    .commands
+                    .is_empty()
+            );
         }
     }
 

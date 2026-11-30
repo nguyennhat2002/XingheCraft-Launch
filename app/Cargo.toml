@@ -1,6 +1,6 @@
 [package]
 name = "xinghe-launcher"
-version = "0.13.7"
+version = "0.13.8"
 edition = "2024"
 authors = ["nguyennhat2002"]
 description = "Xinghe application catalog and GitHub update launcher"
@@ -24,6 +24,8 @@ open = "5"
 rfd = "0.17"
 tray-icon = "0.24"
 tempfile = "3"
+log = "0.4"
+arboard = "3"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

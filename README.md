@@ -22,10 +22,16 @@ cargo install cargo-wix --version 0.3.9 --locked
 Then build:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File app\build-msi.ps1
+powershell -ExecutionPolicy Bypass -File app\build-msi.ps1 -Variant Both
+powershell -ExecutionPolicy Bypass -File app\verify-msi.ps1 `
+  -MsiPath app\dist\xinghe-launcher-windows-x64-0.13.8.msi `
+  -ExpectedVersion 0.13.8 -Intent Normal
+powershell -ExecutionPolicy Bypass -File app\verify-msi.ps1 `
+  -MsiPath app\dist\xinghe-launcher-windows-x64-0.13.8-rollback.msi `
+  -ExpectedVersion 0.13.8 -Intent Rollback
 ```
 
-The script downloads a pinned WiX Toolset 3.14.1 archive into `%LOCALAPPDATA%\XingheBuildTools` and writes the MSI under `app\target\wix\`.
+The script provisions the pinned WiX Toolset 3.14.1 archive into `%LOCALAPPDATA%\XingheBuildTools` and writes the explicit Normal and Rollback MSIs under `app\dist\` by default. Relative `-OutputDir` values resolve under `app\`.
 
 ## Release
 
@@ -34,10 +40,10 @@ The script downloads a pinned WiX Toolset 3.14.1 archive into `%LOCALAPPDATA%\Xi
 3. Push an annotated tag `vX.Y.Z`.
 
 ```powershell
-git tag -a v0.13.5 -m "Xinghe Launcher 0.13.5"
-git push origin v0.13.5
+git tag -a v0.13.8 -m "Xinghe Launcher 0.13.8"
+git push origin v0.13.8
 ```
 
-The tag starts `.github/workflows/release.yml`, which runs formatting, Clippy, tests, builds the MSI, uploads `SHA256SUMS.txt`, and publishes the GitHub Release.
+The tag starts the three-job `.github/workflows/release.yml`: **Build** runs formatting, Clippy and tests, builds/verifies both MSIs and writes `SHA256SUMS.txt`; **Smoke** resolves and verifies the exact previous stable release and runs the real-process N-1 → Current → N-1 gate; **Publish** additively backfills the exact N-1 Rollback asset and only makes the Current release public after all digest and asset assertions. N-2 is never used as a fallback.
 
-Signing is optional. Set repository variable `SIGN_RELEASES=true` and provide the `WINDOWS_CERTIFICATE_BASE64` / `WINDOWS_CERTIFICATE_PASSWORD` secrets to enable it. See [app/RELEASE.md](app/RELEASE.md) for signing setup, update testing, and asset requirements.
+Both Normal and Rollback MSI assets are **unsigned**; the workflow has no signing path or certificate secrets. See [app/RELEASE.md](app/RELEASE.md) for update/testing, backfill, and asset requirements.

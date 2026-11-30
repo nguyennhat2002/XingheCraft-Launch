@@ -1,7 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod desktop;
+// Task 7 keeps RollingLog and write_snapshot for its inline tests. They share
+// this production module, so only non-test builds need the dead-code allowance.
+#[cfg_attr(not(test), allow(dead_code))]
+mod diagnostics;
 mod i18n;
+mod scheduler;
 mod style;
 mod ui;
 mod updater;
@@ -102,6 +107,34 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Options, String>
     Ok(o)
 }
 
+fn log_process_start(options: &Options) {
+    log::info!(
+        target: "lifecycle",
+        "process_started version={} offline={} background={} after_update={}",
+        env!("CARGO_PKG_VERSION"),
+        options.offline,
+        options.background,
+        options.after_update
+    );
+}
+
+pub(crate) fn log_quit_request(source: &'static str) {
+    log::info!(target: "desktop", "quit_requested source={source}");
+}
+
+fn initialize_logging(options: &Options) {
+    if options.diagnostic() {
+        return;
+    }
+    let data_dir = xinghe_launcher::model::data_dir();
+    if let Err(error) = diagnostics::init(&data_dir) {
+        log_process_start(options);
+        log::warn!(target: "diagnostics", "logger_init_failed error={error}");
+    } else {
+        log_process_start(options);
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let options = match parse() {
         Ok(o) => o,
@@ -110,8 +143,10 @@ fn main() -> eframe::Result<()> {
             std::process::exit(2)
         }
     };
+    initialize_logging(&options);
     #[cfg(windows)]
     if options.quit {
+        log_quit_request("cli");
         if let Err(error) = desktop::Instance::request_quit() {
             eprintln!("{error}");
             std::process::exit(1);
@@ -251,5 +286,102 @@ mod tests {
             parse_from(args(&["--offline"])).unwrap().capabilities(),
             Capabilities::ordinary(true)
         );
+    }
+
+    fn run_startup_child(mode: &str, data_dir: &std::path::Path) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::task8_startup_child", "--nocapture"])
+            .env("XINGHE_TASK8_STARTUP_CHILD", mode)
+            .env("XINGHE_DATA_DIR", data_dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "startup child {mode} failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn diagnostic_modes_do_not_initialize_logging_or_touch_user_data() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("state.json"), b"unchanged").unwrap();
+
+        run_startup_child("diagnostic", temp.path());
+
+        assert_eq!(
+            std::fs::read(temp.path().join("state.json")).unwrap(),
+            b"unchanged"
+        );
+        assert!(!temp.path().join("logs").exists());
+        assert!(!temp.path().join("diagnostics").exists());
+    }
+
+    #[test]
+    fn ordinary_logging_initialization_failure_is_nonfatal() {
+        let temp = tempfile::tempdir().unwrap();
+        let blocked = temp.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+
+        run_startup_child("blocked", &blocked);
+
+        assert!(!blocked.join("logs").exists());
+    }
+
+    #[test]
+    fn ordinary_log_smoke_uses_startup_quit_helpers_and_redacts() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().to_path_buf();
+
+        run_startup_child("ordinary", &data);
+
+        let log = std::fs::read_to_string(data.join("logs/launcher.log")).unwrap();
+        let started = log.find("process_started").expect("missing process start");
+        let quit = log.find("quit_requested").expect("missing quit request");
+        let redaction = log
+            .find("smoke_redaction")
+            .expect("missing redaction smoke marker");
+        assert!(started < quit && quit < redaction, "log order:\n{log}");
+        assert!(log.contains(env!("CARGO_PKG_VERSION")), "{log}");
+        assert!(log.contains("<redacted>"), "{log}");
+        assert!(!log.contains("task8-redaction-sentinel"), "{log}");
+        assert!(!log.contains(&data.display().to_string()), "{log}");
+    }
+
+    #[test]
+    fn task8_startup_child() {
+        let Some(mode) = std::env::var_os("XINGHE_TASK8_STARTUP_CHILD") else {
+            return;
+        };
+        let mode = mode.to_string_lossy().into_owned();
+        let data = xinghe_launcher::model::data_dir();
+        match mode.as_str() {
+            "diagnostic" => {
+                for values in [&["--screenshot", "capture.png"][..], &["--smoke"][..]] {
+                    let options = parse_from(args(values)).unwrap();
+                    initialize_logging(&options);
+                    assert_eq!(diagnostics::status(), diagnostics::LoggerStatus::default());
+                }
+                assert!(!data.join("logs").exists());
+            }
+            "blocked" => {
+                initialize_logging(&parse_from(args(&[])).unwrap());
+                let status = diagnostics::status();
+                assert!(!status.initialized);
+                assert!(status.last_error.is_some());
+            }
+            "ordinary" => {
+                initialize_logging(&parse_from(args(&[])).unwrap());
+                assert!(diagnostics::status().initialized);
+                log_quit_request("cli");
+                log::warn!(
+                    target: "diagnostics",
+                    "smoke_redaction data_dir={} token=task8-redaction-sentinel",
+                    data.display()
+                );
+            }
+            other => panic!("unknown startup child mode: {other}"),
+        }
     }
 }

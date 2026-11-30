@@ -5,21 +5,45 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
-
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  windows-msi:
+  build:
+    permissions:
+      contents: read
     runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate stable tag matches Cargo version
+        id: version
+        run: |
+          $manifest = Get-Content app\Cargo.toml -Raw
+          if ($manifest -notmatch '(?m)^version = "([^"]+)"') {
+            throw "Could not read package version from app\Cargo.toml"
+          }
+          $version = $Matches[1]
+          if ($version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw "Cargo version must be stable no-leading-zero MAJOR.MINOR.PATCH: $version"
+          }
+          $parsed = $null
+          if (-not [Version]::TryParse($version, [ref]$parsed)) { throw "Invalid System.Version: $version" }
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cne "v$version") { throw "Tag $tag must exactly match v$version" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
 
       - name: Install Rust tools
-        shell: pwsh
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
@@ -27,100 +51,645 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Validate tag matches Cargo version
-        shell: pwsh
-        run: |
-          $manifest = Get-Content app\Cargo.toml -Raw
-          if ($manifest -notmatch '(?m)^version = "([^"]+)"') {
-            throw "Could not read package version from app\Cargo.toml"
-          }
-          $version = $Matches[1]
-          $tag = "${{ github.ref_name }}"
-          if ($tag -ne "v$version") {
-            throw "Tag $tag must match app version v$version"
-          }
-          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
-
       - name: Check formatting
-        shell: pwsh
         run: cargo fmt --all --manifest-path app\Cargo.toml -- --check
 
       - name: Clippy
-        shell: pwsh
         run: cargo clippy --locked --manifest-path app\Cargo.toml --all-targets --all-features -- -D warnings
 
       - name: Test
-        shell: pwsh
         run: cargo test --locked --manifest-path app\Cargo.toml
 
       - name: Install cargo-wix
-        shell: pwsh
         run: cargo install cargo-wix --version 0.3.9 --locked
 
-      - name: Build MSI
-        shell: pwsh
-        run: ./app/build-msi.ps1
+      - name: Build both MSI variants
+        run: ./app/build-msi.ps1 -Variant Both -OutputDir (Join-Path $env:GITHUB_WORKSPACE "dist")
 
-      - name: Prepare release asset
-        shell: pwsh
+      - name: Verify both MSI variants
         run: |
-          $msi = Get-ChildItem app\target\wix\*.msi |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
-          if (-not $msi) {
-            throw "MSI output was not found"
-          }
-          New-Item -ItemType Directory -Force dist | Out-Null
-          $assetName = "xinghe-launcher-windows-x64-$env:RELEASE_VERSION.msi"
-          Copy-Item $msi.FullName (Join-Path dist $assetName)
-          "ASSET_NAME=$assetName" >> $env:GITHUB_ENV
+          $normal = Join-Path dist "xinghe-launcher-windows-x64-$env:RELEASE_VERSION.msi"
+          $rollback = Join-Path dist "xinghe-launcher-windows-x64-$env:RELEASE_VERSION-rollback.msi"
+          ./app/verify-msi.ps1 -MsiPath $normal -ExpectedVersion $env:RELEASE_VERSION -Intent Normal
+          ./app/verify-msi.ps1 -MsiPath $rollback -ExpectedVersion $env:RELEASE_VERSION -Intent Rollback
 
-      - name: Sign MSI
-        if: vars.SIGN_RELEASES == 'true'
+      - name: Write exact checksums
+        run: |
+          $normalName = "xinghe-launcher-windows-x64-$env:RELEASE_VERSION.msi"
+          $rollbackName = "xinghe-launcher-windows-x64-$env:RELEASE_VERSION-rollback.msi"
+          $normalHash = (Get-FileHash (Join-Path dist $normalName) -Algorithm SHA256).Hash.ToLowerInvariant()
+          $rollbackHash = (Get-FileHash (Join-Path dist $rollbackName) -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifest = "$normalHash  $normalName`n$rollbackHash  $rollbackName`n"
+          [IO.File]::WriteAllBytes((Join-Path dist "SHA256SUMS.txt"), [Text.Encoding]::ASCII.GetBytes($manifest))
+
+      - name: Upload internal Build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xinghe-current-msi
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/xinghe-launcher-windows-x64-${{ steps.version.outputs.version }}.msi
+            dist/xinghe-launcher-windows-x64-${{ steps.version.outputs.version }}-rollback.msi
+            dist/SHA256SUMS.txt
+
+  smoke:
+    needs: build
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ needs.build.outputs.version }}
+    defaults:
+      run:
         shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install cargo-wix for missing N-1 Rollback
+        run: cargo install cargo-wix --version 0.3.9 --locked
+
+      - name: Provision pinned WiX 3.14.1
+        run: |
+          $cache = Join-Path $env:LOCALAPPDATA "XingheBuildTools"
+          $zip = Join-Path $cache "wix314-binaries.zip"
+          $wixDir = Join-Path $cache "wix314"
+          $expectedHash = "6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31"
+          New-Item -ItemType Directory -Path $cache -Force | Out-Null
+          if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) {
+            Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip" -OutFile $zip
+          }
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expectedHash) {
+            throw "WiX archive SHA-256 mismatch"
+          }
+          $tools = @("candle.exe", "light.exe", "dark.exe")
+          $missing = @($tools | Where-Object { -not (Test-Path -LiteralPath (Join-Path $wixDir $_) -PathType Leaf) })
+          if ($missing.Count -gt 0) { Expand-Archive -LiteralPath $zip -DestinationPath $wixDir -Force }
+          foreach ($tool in $tools) {
+            if (-not (Test-Path -LiteralPath (Join-Path $wixDir $tool) -PathType Leaf)) { throw "Missing verified WiX tool: $tool" }
+          }
+
+      - name: Download and verify exact Build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: xinghe-current-msi
+          path: current-assets
+
+      - name: Verify Current checksums and exact filenames
         env:
-          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_BASE64)) {
-            throw "WINDOWS_CERTIFICATE_BASE64 repository secret is required"
+          $normalName = "xinghe-launcher-windows-x64-$env:RELEASE_VERSION.msi"
+          $rollbackName = "xinghe-launcher-windows-x64-$env:RELEASE_VERSION-rollback.msi"
+          $expected = @($normalName, $rollbackName, "SHA256SUMS.txt")
+          $actual = @(Get-ChildItem -LiteralPath current-assets -File -Force | ForEach-Object { $_.Name })
+          if ($actual.Count -ne $expected.Count) { throw "Build artifact must contain exactly three files." }
+          foreach ($name in $expected) {
+            if (@($actual | Where-Object { $_ -ceq $name }).Count -ne 1) { throw "Build artifact is missing exact file $name" }
           }
-          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)) {
-            throw "WINDOWS_CERTIFICATE_PASSWORD repository secret is required"
+          $lines = @([IO.File]::ReadAllLines((Join-Path current-assets "SHA256SUMS.txt")))
+          if ($lines.Count -ne 2) { throw "Current SHA256SUMS.txt must contain exactly two lines." }
+          $seen = [hashtable]::new([StringComparer]::Ordinal)
+          foreach ($line in $lines) {
+            if ($line -notmatch '^([0-9a-fA-F]{64})  (.+)$') { throw "Malformed Current checksum line." }
+            $hash = $Matches[1].ToLowerInvariant()
+            $name = $Matches[2]
+            if ($name -cnotin $expected[0..1] -or $seen.ContainsKey($name)) { throw "Unexpected or duplicate Current checksum line: $name" }
+            $seen[$name] = $hash
           }
-          ./app/sign-msi.ps1 `
-            -MsiPath (Join-Path dist $env:ASSET_NAME) `
-            -Password $env:WINDOWS_CERTIFICATE_PASSWORD
+          foreach ($name in @($normalName, $rollbackName)) {
+            if (-not $seen.ContainsKey($name)) { throw "Current checksum is missing $name" }
+            $actualHash = (Get-FileHash -LiteralPath (Join-Path current-assets $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -cne $seen[$name]) { throw "Current artifact hash mismatch: $name" }
+          }
 
-      - name: Signing disabled
-        if: vars.SIGN_RELEASES != 'true'
-        shell: pwsh
-        run: Write-Warning "SIGN_RELEASES is not true; publishing an unsigned MSI."
-
-      - name: Write checksums
-        shell: pwsh
-        run: |
-          $asset = Join-Path dist $env:ASSET_NAME
-          $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $env:ASSET_NAME" | Set-Content -Encoding ascii dist\SHA256SUMS.txt
-
-      - name: Publish GitHub Release
-        shell: pwsh
+      - name: Resolve and verify N-1 release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          $files = @(
-            (Join-Path dist $env:ASSET_NAME),
-            (Join-Path dist "SHA256SUMS.txt")
-          )
-          gh release view $tag --json tagName 2>$null | Out-Null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag $files --verify-tag --title "Xinghe Launcher $tag" --generate-notes
+          $ErrorActionPreference = "Stop"
+
+          function ConvertFrom-PaginatedReleaseJson {
+            param([Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$Lines)
+            if ($Lines.Count -eq 0) { throw "GitHub returned an empty or invalid release response." }
+            $payload = ($Lines -join "`n") | ConvertFrom-Json
+            foreach ($page in @($payload)) {
+              foreach ($release in @($page)) { $release }
+            }
+          }
+
+          function Resolve-PreviousStableRelease {
+            param(
+              [Parameter(Mandatory = $true)][object[]]$Releases,
+              [Parameter(Mandatory = $true)][Version]$CurrentVersion
+            )
+            $selected = $null
+            $selectedVersion = $null
+            foreach ($release in $Releases) {
+              if ($release.draft -or $release.prerelease) { continue }
+              $tag = [string]$release.tag_name
+              if ($tag -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { continue }
+              $versionText = $tag.Substring(1)
+              $parsed = $null
+              if (-not [Version]::TryParse($versionText, [ref]$parsed)) { continue }
+              if ($parsed -ge $CurrentVersion) { continue }
+              if ($null -eq $selectedVersion -or $parsed -gt $selectedVersion) {
+                $selectedVersion = $parsed
+                $selected = [pscustomobject]@{
+                  tag_name = $tag
+                  version = $versionText
+                  draft = $release.draft
+                  prerelease = $release.prerelease
+                  assets = @($release.assets)
+                }
+              }
+            }
+            if ($null -eq $selected) { throw "No stable release exists strictly below Current version $CurrentVersion." }
+            return $selected
+          }
+
+          function Find-ExactReleaseAsset {
+            param(
+              [Parameter(Mandatory = $true)][object]$Release,
+              [Parameter(Mandatory = $true)][string]$Name
+            )
+            $intent = if ($Name -like "*-rollback.msi") { "Rollback" } else { "Normal" }
+            $matches = @($Release.assets | Where-Object { [string]$_.name -ceq $Name })
+            if ($matches.Count -ne 1) { throw "Exact $intent release asset '$Name' was not found uniquely on $($Release.tag_name)." }
+            return $matches[0]
+          }
+
+          function Assert-ReleaseAsset {
+            param(
+              [Parameter(Mandatory = $true)][object]$Asset,
+              [Parameter(Mandatory = $true)][string]$Name,
+              [Parameter(Mandatory = $true)][string]$Tag
+            )
+            if ([string]$Asset.name -cne $Name) { throw "Release asset metadata name mismatch for $Name" }
+            $size = 0L
+            if (-not [Int64]::TryParse([string]$Asset.size, [ref]$size) -or $size -le 0) {
+              throw "Release asset metadata has invalid size for $Name"
+            }
+            if ([string]$Asset.digest -notmatch '^sha256:([0-9a-fA-F]{64})$') {
+              throw "Release asset metadata has invalid sha256 digest for $Name"
+            }
+            $canonical = "https://github.com/nguyennhat2002/XingheCraft-Launch/releases/download/$Tag/$Name"
+            if (-not [string]::Equals([string]$Asset.browser_download_url, $canonical, [StringComparison]::Ordinal)) {
+              throw "Release asset metadata URL is not the exact canonical URL for $Name"
+            }
+          }
+
+          function Save-VerifiedAsset {
+            param([object]$Asset, [string]$Destination)
+            $digestMatch = [Regex]::Match([string]$Asset.digest, '^sha256:([0-9a-fA-F]{64})$')
+            if (-not $digestMatch.Success) { throw "Invalid digest metadata for $($Asset.name)" }
+            $expectedHash = $digestMatch.Groups[1].Value.ToLowerInvariant()
+            Invoke-WebRequest -UseBasicParsing -Uri ([string]$Asset.browser_download_url) -OutFile $Destination
+            $actualSize = (Get-Item -LiteralPath $Destination).Length
+            if ($actualSize -ne [Int64]$Asset.size) { throw "Downloaded asset size mismatch: $($Asset.name)" }
+            $actualHash = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -cne $expectedHash) { throw "Downloaded asset digest mismatch: $($Asset.name)" }
+          }
+
+          if ($env:RELEASE_VERSION -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw "Current Cargo version is not a stable exact version: $env:RELEASE_VERSION"
+          }
+          $currentVersion = [Version]$env:RELEASE_VERSION
+          $pageLines = @(& gh api --paginate --slurp -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "repos/$env:GITHUB_REPOSITORY/releases?per_page=100")
+          if ($LASTEXITCODE -ne 0) { throw "GitHub release listing failed with exit code $LASTEXITCODE." }
+          $releases = @(ConvertFrom-PaginatedReleaseJson -Lines $pageLines)
+          if ($releases.Count -eq 0) { throw "GitHub returned an empty release list." }
+          $previous = Resolve-PreviousStableRelease -Releases $releases -CurrentVersion $currentVersion
+          $previousTag = [string]$previous.tag_name
+          $previousVersion = [string]$previous.version
+          $previousNormalName = "xinghe-launcher-windows-x64-$previousVersion.msi"
+          $previousRollbackName = "xinghe-launcher-windows-x64-$previousVersion-rollback.msi"
+          $previousNormalAsset = Find-ExactReleaseAsset -Release $previous -Name $previousNormalName
+          Assert-ReleaseAsset -Asset $previousNormalAsset -Name $previousNormalName -Tag $previousTag
+
+          New-Item -ItemType Directory -Path previous-assets -Force | Out-Null
+          $previousNormalPath = Join-Path previous-assets $previousNormalName
+          Save-VerifiedAsset -Asset $previousNormalAsset -Destination $previousNormalPath
+          $previousRollbackPath = Join-Path previous-assets $previousRollbackName
+          $rollbackMatches = @($previous.assets | Where-Object { [string]$_.name -ceq $previousRollbackName })
+          if ($rollbackMatches.Count -gt 1) { throw "Exact N-1 Rollback asset is duplicated; refusing to choose one." }
+          if ($rollbackMatches.Count -eq 1) {
+            $previousRollbackAsset = $rollbackMatches[0]
+            Assert-ReleaseAsset -Asset $previousRollbackAsset -Name $previousRollbackName -Tag $previousTag
+            Save-VerifiedAsset -Asset $previousRollbackAsset -Destination $previousRollbackPath
           } else {
-            gh release upload $tag $files --clobber
-            gh release edit $tag --draft=false
+            Write-Output "N-1 has no exact Rollback asset; building only $previousTag. N-2 is never considered."
+            ./app/build-previous-rollback.ps1 -Tag $previousTag -OutputPath $previousRollbackPath
+            if (-not (Test-Path -LiteralPath $previousRollbackPath -PathType Leaf)) { throw "N-1 Rollback builder did not create the exact output." }
           }
-          if ($env:RELEASE_VERSION.Contains("-")) {
-            gh release edit $tag --prerelease
+          $previousRollbackHash = (Get-FileHash -LiteralPath $previousRollbackPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "PREVIOUS_TAG=$previousTag" >> $env:GITHUB_ENV
+          "PREVIOUS_VERSION=$previousVersion" >> $env:GITHUB_ENV
+          "PREVIOUS_ROLLBACK_NAME=$previousRollbackName" >> $env:GITHUB_ENV
+          "PREVIOUS_ROLLBACK_SHA256=$previousRollbackHash" >> $env:GITHUB_ENV
+          Write-Output "Selected N-1: $previousTag ($previousVersion); Rollback SHA256=$previousRollbackHash"
+
+      - name: Run real-process N-1 to Current to N-1 smoke
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          ./app/smoke-upgrade.ps1 `
+            -CurrentNormalMsi (Join-Path current-assets "xinghe-launcher-windows-x64-$env:RELEASE_VERSION.msi") `
+            -CurrentRollbackMsi (Join-Path current-assets "xinghe-launcher-windows-x64-$env:RELEASE_VERSION-rollback.msi") `
+            -PreviousNormalMsi (Join-Path previous-assets "xinghe-launcher-windows-x64-$env:PREVIOUS_VERSION.msi") `
+            -PreviousRollbackMsi (Join-Path previous-assets $env:PREVIOUS_ROLLBACK_NAME) `
+            -ExpectedCurrentVersion $env:RELEASE_VERSION `
+            -ExpectedPreviousVersion $env:PREVIOUS_VERSION `
+            -WorkDir (Join-Path $env:GITHUB_WORKSPACE "smoke-work") `
+            -WixCache (Join-Path $env:LOCALAPPDATA "XingheBuildTools")
+
+      - name: Upload smoke logs and failure screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xinghe-smoke-logs
+          if-no-files-found: ignore
+          retention-days: 14
+          path: smoke-work/
+
+      - name: Prepare and upload smoke success artifact
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $resultDir = "smoke-result"
+          New-Item -ItemType Directory -Path $resultDir -Force | Out-Null
+          $rollbackName = $env:PREVIOUS_ROLLBACK_NAME
+          Copy-Item -LiteralPath (Join-Path previous-assets $rollbackName) -Destination (Join-Path $resultDir $rollbackName)
+          $result = [ordered]@{
+            current_version = $env:RELEASE_VERSION
+            previous_version = $env:PREVIOUS_VERSION
+            previous_tag = $env:PREVIOUS_TAG
+            rollback_filename = $rollbackName
+            rollback_sha256 = $env:PREVIOUS_ROLLBACK_SHA256
           }
+          $json = $result | ConvertTo-Json
+          [IO.File]::WriteAllText((Join-Path $resultDir "smoke-result.json"), $json, (New-Object Text.UTF8Encoding($false)))
+
+      - name: Upload smoke success artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xinghe-smoke-result
+          if-no-files-found: error
+          retention-days: 14
+          path: smoke-result/
+
+  publish:
+    needs: smoke
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download Build and Smoke artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: xinghe-current-msi
+          path: verified/current
+
+      - name: Download exact Smoke artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: xinghe-smoke-result
+          path: verified/smoke
+
+      - name: Validate artifact identity and hashes before upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.smoke.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $currentDir = (Resolve-Path verified/current).Path
+          $smokeDir = (Resolve-Path verified/smoke).Path
+          $normalName = "xinghe-launcher-windows-x64-$env:RELEASE_VERSION.msi"
+          $rollbackName = "xinghe-launcher-windows-x64-$env:RELEASE_VERSION-rollback.msi"
+          $expectedCurrent = @($normalName, $rollbackName, "SHA256SUMS.txt")
+          $actualCurrent = @(Get-ChildItem -LiteralPath $currentDir -File -Force | ForEach-Object { $_.Name })
+          if ($actualCurrent.Count -ne 3) { throw "Current artifact identity failure: expected exactly three files." }
+          foreach ($name in $expectedCurrent) {
+            if (@($actualCurrent | Where-Object { $_ -ceq $name }).Count -ne 1) { throw "Current artifact identity failure: missing $name" }
+          }
+          $lines = @([IO.File]::ReadAllLines((Join-Path $currentDir "SHA256SUMS.txt")))
+          if ($lines.Count -ne 2) { throw "Current artifact checksum manifest must have exactly two lines." }
+          $hashes = [hashtable]::new([StringComparer]::Ordinal)
+          foreach ($line in $lines) {
+            if ($line -notmatch '^([0-9a-fA-F]{64})  (.+)$') { throw "Malformed Current artifact checksum." }
+            $hashes[$Matches[2]] = $Matches[1].ToLowerInvariant()
+          }
+          foreach ($name in @($normalName, $rollbackName)) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $currentDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (-not $hashes.ContainsKey($name) -or $hash -cne $hashes[$name]) { throw "Current artifact hash validation failed: $name" }
+          }
+
+          $resultPath = Join-Path $smokeDir "smoke-result.json"
+          if (-not (Test-Path -LiteralPath $resultPath -PathType Leaf)) { throw "Smoke result JSON is missing." }
+          $result = [IO.File]::ReadAllText($resultPath) | ConvertFrom-Json
+          $requiredFields = @("current_version", "previous_version", "previous_tag", "rollback_filename", "rollback_sha256")
+          $actualFields = @($result.PSObject.Properties.Name)
+          if ($actualFields.Count -ne $requiredFields.Count) { throw "Smoke result JSON field set is invalid." }
+          foreach ($field in $requiredFields) {
+            if (@($actualFields | Where-Object { $_ -ceq $field }).Count -ne 1) { throw "Smoke result JSON is missing $field" }
+          }
+          if ([string]$result.current_version -cne $env:RELEASE_VERSION) { throw "Smoke Current version does not match Build." }
+          if ([string]$result.previous_version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw "Smoke Previous version is invalid." }
+          if ([Version]$result.previous_version -ge [Version]$env:RELEASE_VERSION) { throw "Smoke Previous version is not N-1." }
+          if ([string]$result.previous_tag -cne "v$($result.previous_version)") { throw "Smoke Previous tag/version mismatch." }
+          $expectedRollbackName = "xinghe-launcher-windows-x64-$($result.previous_version)-rollback.msi"
+          if ([string]$result.rollback_filename -cne $expectedRollbackName) { throw "Smoke Rollback filename is not exact." }
+          if ([string]$result.rollback_sha256 -notmatch '^[0-9a-f]{64}$') { throw "Smoke Rollback SHA-256 is invalid." }
+          $smokeFiles = @(Get-ChildItem -LiteralPath $smokeDir -File -Force | ForEach-Object { $_.Name })
+          if ($smokeFiles.Count -ne 2 -or @($smokeFiles | Where-Object { $_ -ceq $expectedRollbackName }).Count -ne 1) {
+            throw "Smoke artifact must contain exactly the Rollback MSI and smoke-result.json."
+          }
+          $rollbackHash = (Get-FileHash -LiteralPath (Join-Path $smokeDir $expectedRollbackName) -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($rollbackHash -cne [string]$result.rollback_sha256) { throw "Smoke Rollback artifact hash mismatch." }
+          "CURRENT_DIR=$currentDir" >> $env:GITHUB_ENV
+          "SMOKE_DIR=$smokeDir" >> $env:GITHUB_ENV
+          "PREVIOUS_TAG=$($result.previous_tag)" >> $env:GITHUB_ENV
+          "PREVIOUS_VERSION=$($result.previous_version)" >> $env:GITHUB_ENV
+          "PREVIOUS_ROLLBACK_NAME=$($result.rollback_filename)" >> $env:GITHUB_ENV
+          "PREVIOUS_ROLLBACK_SHA256=$rollbackHash" >> $env:GITHUB_ENV
+
+      - name: Additively prepare manifests and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.smoke.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          function ConvertFrom-JsonLines {
+            param([Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$Lines)
+            if ($Lines.Count -eq 0) { throw "GitHub CLI returned an empty JSON response." }
+            return (($Lines -join "`n") | ConvertFrom-Json)
+          }
+
+          $repository = $env:GITHUB_REPOSITORY
+          $currentTag = "v$env:RELEASE_VERSION"
+          $currentNormalName = "xinghe-launcher-windows-x64-$env:RELEASE_VERSION.msi"
+          $currentRollbackName = "xinghe-launcher-windows-x64-$env:RELEASE_VERSION-rollback.msi"
+          $currentNormalPath = Join-Path $env:CURRENT_DIR $currentNormalName
+          $currentRollbackPath = Join-Path $env:CURRENT_DIR $currentRollbackName
+          $currentManifestPath = Join-Path $env:CURRENT_DIR "SHA256SUMS.txt"
+          $previousRollbackPath = Join-Path $env:SMOKE_DIR $env:PREVIOUS_ROLLBACK_NAME
+          $previousRollbackHash = (Get-FileHash -LiteralPath $previousRollbackPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($previousRollbackHash -cne $env:PREVIOUS_ROLLBACK_SHA256) { throw "Smoke-tested N-1 Rollback changed after artifact validation." }
+
+          function Get-ReleaseManifestPath {
+            param([Parameter(Mandatory = $true)][string]$Directory)
+            return Join-Path $Directory "SHA256SUMS.txt"
+          }
+
+          function Get-VerifiedAssetSha256 {
+            param(
+              [Parameter(Mandatory = $true)][object]$Asset,
+              [Parameter(Mandatory = $true)][string]$Name
+            )
+            if ([string]$Asset.name -cne $Name) { throw "GitHub asset name/digest mismatch for $Name" }
+            $digestMatch = [Regex]::Match([string]$Asset.digest, '^sha256:([0-9a-fA-F]{64})$')
+            if (-not $digestMatch.Success) { throw "GitHub asset digest is missing or invalid for $Name" }
+            return $digestMatch.Groups[1].Value.ToLowerInvariant()
+          }
+
+          function New-AdditiveReleaseManifest {
+            param(
+              [Parameter(Mandatory = $true)][string]$SourcePath,
+              [Parameter(Mandatory = $true)][string]$OutputPath,
+              [Parameter(Mandatory = $true)][string]$NormalFilename,
+              [Parameter(Mandatory = $true)][string]$NormalSha256,
+              [Parameter(Mandatory = $true)][string]$RollbackFilename,
+              [Parameter(Mandatory = $true)][string]$RollbackSha256
+            )
+            if ($NormalSha256 -notmatch '^[0-9a-fA-F]{64}$') { throw "Invalid Normal SHA-256." }
+            if ($RollbackSha256 -notmatch '^[0-9a-fA-F]{64}$') { throw "Invalid Rollback SHA-256." }
+            $sourceBytes = [IO.File]::ReadAllBytes($SourcePath)
+            $bomLength = 0
+            if ($sourceBytes.Length -ge 3 -and $sourceBytes[0] -eq 239 -and $sourceBytes[1] -eq 187 -and $sourceBytes[2] -eq 191) { $bomLength = 3 }
+            for ($index = $bomLength; $index -lt $sourceBytes.Length; $index++) {
+              if ($sourceBytes[$index] -gt 127) { throw "Existing checksum manifest is not ASCII; refusing unsafe replacement." }
+            }
+            $text = [Text.Encoding]::ASCII.GetString($sourceBytes, $bomLength, $sourceBytes.Length - $bomLength)
+            $normalized = $text.Replace("`r`n", "`n")
+            $normalFound = $false
+            $rollbackFound = $false
+            $normalPattern = '^(?<hash>[0-9a-fA-F]{64})  ' + [Regex]::Escape($NormalFilename) + '$'
+            $rollbackPattern = '^(?<hash>[0-9a-fA-F]{64})  ' + [Regex]::Escape($RollbackFilename) + '$'
+            foreach ($line in ($normalized -split "`n")) {
+              if ($line -cmatch $normalPattern) {
+                if ($normalFound) { throw "Existing Normal checksum line is duplicated." }
+                if ($Matches['hash'].ToLowerInvariant() -cne $NormalSha256.ToLowerInvariant()) {
+                  throw "Existing Normal checksum line conflicts with the published GitHub digest."
+                }
+                $normalFound = $true
+              } elseif ($line.IndexOf($NormalFilename, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "Existing Normal checksum line is malformed or conflicts with the published GitHub digest."
+              } elseif ($line -cmatch $rollbackPattern) {
+                if ($rollbackFound) { throw "Existing Rollback checksum line is duplicated." }
+                if ($Matches['hash'].ToLowerInvariant() -cne $RollbackSha256.ToLowerInvariant()) {
+                  throw "Existing Rollback checksum line conflicts with the smoke-tested digest."
+                }
+                $rollbackFound = $true
+              } elseif ($line.IndexOf($RollbackFilename, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "Existing Rollback checksum line is malformed or conflicts with the smoke-tested digest."
+              }
+            }
+            if (-not $normalFound) {
+              throw "Existing checksum manifest is missing the exact Normal asset line."
+            }
+            if ($rollbackFound) {
+              [IO.File]::WriteAllBytes($OutputPath, $sourceBytes)
+              return $false
+            }
+            $newline = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+            $prefix = ""
+            if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $prefix = $newline }
+            $addition = $prefix + "$($RollbackSha256.ToLowerInvariant())  $RollbackFilename" + $newline
+            $combined = New-Object byte[] ($sourceBytes.Length + [Text.Encoding]::ASCII.GetByteCount($addition))
+            [Array]::Copy($sourceBytes, $combined, $sourceBytes.Length)
+            [Array]::Copy([Text.Encoding]::ASCII.GetBytes($addition), 0, $combined, $sourceBytes.Length, [Text.Encoding]::ASCII.GetByteCount($addition))
+            [IO.File]::WriteAllBytes($OutputPath, $combined)
+            return $true
+          }
+
+          function Get-Release {
+            param([string]$Tag)
+            $json = & gh api -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "repos/$repository/releases/tags/$Tag"
+            if ($LASTEXITCODE -ne 0) { throw "Could not read GitHub release $Tag" }
+            return (ConvertFrom-JsonLines -Lines $json)
+          }
+
+          function Find-Asset {
+            param([object]$Release, [string]$Name)
+            $matches = @($Release.assets | Where-Object { [string]$_.name -ceq $Name })
+            if ($matches.Count -gt 1) { throw "Release $($Release.tag_name) has duplicate exact asset $Name" }
+            if ($matches.Count -eq 1) { return $matches[0] }
+            return $null
+          }
+
+          function Assert-GithubAsset {
+            param([object]$Asset, [string]$Name, [string]$ExpectedHash, [long]$ExpectedSize)
+            if ($null -eq $Asset) { throw "GitHub release asset is missing: $Name" }
+            $size = 0L
+            if (-not [Int64]::TryParse([string]$Asset.size, [ref]$size) -or $size -ne $ExpectedSize) {
+              throw "GitHub asset metadata size is invalid for $Name"
+            }
+            $digestMatch = [Regex]::Match([string]$Asset.digest, '^sha256:([0-9a-fA-F]{64})$')
+            if (-not $digestMatch.Success) {
+              throw "GitHub asset metadata digest is invalid for $Name"
+            }
+            if ($digestMatch.Groups[1].Value.ToLowerInvariant() -cne $ExpectedHash) { throw "GitHub asset digest conflicts for $Name" }
+          }
+
+          function Ensure-NoClobberAsset {
+            param([object]$Release, [string]$Tag, [string]$Name, [string]$Path, [string]$ExpectedHash)
+            $existing = Find-Asset -Release $Release -Name $Name
+            $size = (Get-Item -LiteralPath $Path).Length
+            if ($null -ne $existing) {
+              Assert-GithubAsset -Asset $existing -Name $Name -ExpectedHash $ExpectedHash -ExpectedSize $size
+              return
+            }
+            & gh release upload $Tag $Path
+            if ($LASTEXITCODE -ne 0) { throw "No-clobber upload failed for $Tag/$Name" }
+          }
+
+          function Read-ExistingManifest {
+            param([object]$Release, [string]$Tag, [string]$Directory)
+            $asset = Find-Asset -Release $Release -Name "SHA256SUMS.txt"
+            $path = Join-Path $Directory "existing-SHA256SUMS.txt"
+            if ($null -eq $asset) {
+              [IO.File]::WriteAllBytes($path, [byte[]]@())
+              return $path
+            }
+            & gh release download $Tag --pattern "SHA256SUMS.txt" --dir $Directory | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Could not download existing $Tag/SHA256SUMS.txt" }
+            $downloaded = Join-Path $Directory "SHA256SUMS.txt"
+            if ((Get-Item -LiteralPath $downloaded).Length -ne [Int64]$asset.size) { throw "Existing manifest size mismatch on $Tag" }
+            $digestMatch = [Regex]::Match([string]$asset.digest, '^sha256:([0-9a-fA-F]{64})$')
+            if (-not $digestMatch.Success) { throw "Existing manifest digest is missing or invalid on $Tag" }
+            $expected = $digestMatch.Groups[1].Value.ToLowerInvariant()
+            if ((Get-FileHash -LiteralPath $downloaded -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected) {
+              throw "Existing manifest digest mismatch on $Tag"
+            }
+            return $downloaded
+          }
+
+          # Artifact identity/hash validation has already completed in the prior step.
+          $previousRelease = Get-Release -Tag $env:PREVIOUS_TAG
+          if ($previousRelease.draft -or $previousRelease.prerelease) { throw "N-1 release must be public and stable." }
+          $existingPreviousRollback = Find-Asset -Release $previousRelease -Name $env:PREVIOUS_ROLLBACK_NAME
+          $previousRollbackSize = (Get-Item -LiteralPath $previousRollbackPath).Length
+          if ($null -eq $existingPreviousRollback) {
+            & gh release upload $env:PREVIOUS_TAG $previousRollbackPath
+            if ($LASTEXITCODE -ne 0) { throw "Additive N-1 Rollback upload failed; no asset was replaced." }
+            $previousRelease = Get-Release -Tag $env:PREVIOUS_TAG
+            $existingPreviousRollback = Find-Asset -Release $previousRelease -Name $env:PREVIOUS_ROLLBACK_NAME
+          }
+          Assert-GithubAsset -Asset $existingPreviousRollback -Name $env:PREVIOUS_ROLLBACK_NAME -ExpectedHash $previousRollbackHash -ExpectedSize $previousRollbackSize
+          $previousNormalName = "xinghe-launcher-windows-x64-$env:PREVIOUS_VERSION.msi"
+          $previousNormalAsset = Find-Asset -Release $previousRelease -Name $previousNormalName
+          if ($null -eq $previousNormalAsset) { throw "N-1 Normal asset is missing during manifest validation." }
+          $previousNormalHash = Get-VerifiedAssetSha256 -Asset $previousNormalAsset -Name $previousNormalName
+
+          $previousManifestDir = Join-Path $env:GITHUB_WORKSPACE "previous-manifest"
+          New-Item -ItemType Directory -Path $previousManifestDir -Force | Out-Null
+          $previousSource = Read-ExistingManifest -Release $previousRelease -Tag $env:PREVIOUS_TAG -Directory $previousManifestDir
+          $previousPrepared = Get-ReleaseManifestPath -Directory $previousManifestDir
+          $previousChanged = New-AdditiveReleaseManifest -SourcePath $previousSource -OutputPath $previousPrepared -NormalFilename $previousNormalName -NormalSha256 $previousNormalHash -RollbackFilename $env:PREVIOUS_ROLLBACK_NAME -RollbackSha256 $previousRollbackHash
+          if ($previousChanged) {
+            # SHA256SUMS.txt is the sole controlled clobber exception; MSIs are never replaced.
+            & gh release upload $env:PREVIOUS_TAG $previousPrepared --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Controlled N-1 manifest replacement failed." }
+          }
+          $previousRelease = Get-Release -Tag $env:PREVIOUS_TAG
+          Assert-GithubAsset -Asset (Find-Asset -Release $previousRelease -Name $env:PREVIOUS_ROLLBACK_NAME) -Name $env:PREVIOUS_ROLLBACK_NAME -ExpectedHash $previousRollbackHash -ExpectedSize $previousRollbackSize
+          $previousManifestHash = (Get-FileHash -LiteralPath $previousPrepared -Algorithm SHA256).Hash.ToLowerInvariant()
+          Assert-GithubAsset -Asset (Find-Asset -Release $previousRelease -Name "SHA256SUMS.txt") -Name "SHA256SUMS.txt" -ExpectedHash $previousManifestHash -ExpectedSize (Get-Item -LiteralPath $previousPrepared).Length
+
+          $view = & gh release view $currentTag --json isDraft 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            & gh release create $currentTag --verify-tag --draft --title "Xinghe Launcher $currentTag" --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw "Could not prepare Current release as a draft." }
+          } else {
+            $currentReleaseView = ConvertFrom-JsonLines -Lines $view
+            if (-not $currentReleaseView.isDraft) {
+              throw "Current release already exists but is not a private stable draft; refusing to mutate it."
+            }
+          }
+          $currentRelease = Get-Release -Tag $currentTag
+          if (-not $currentRelease.draft -or $currentRelease.prerelease) { throw "Current release is not a stable draft." }
+          $allowedCurrent = @($currentNormalName, $currentRollbackName, "SHA256SUMS.txt")
+          foreach ($asset in $currentRelease.assets) {
+            if ($asset.name -cnotin $allowedCurrent) { throw "Current draft has unexpected extra asset $($asset.name); refusing to delete it." }
+          }
+          $currentNormalHash = (Get-FileHash -LiteralPath $currentNormalPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $currentRollbackHash = (Get-FileHash -LiteralPath $currentRollbackPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Ensure-NoClobberAsset -Release $currentRelease -Tag $currentTag -Name $currentNormalName -Path $currentNormalPath -ExpectedHash $currentNormalHash
+          Ensure-NoClobberAsset -Release $currentRelease -Tag $currentTag -Name $currentRollbackName -Path $currentRollbackPath -ExpectedHash $currentRollbackHash
+          $currentRelease = Get-Release -Tag $currentTag
+
+          $currentManifestDir = Join-Path $env:GITHUB_WORKSPACE "current-manifest"
+          New-Item -ItemType Directory -Path $currentManifestDir -Force | Out-Null
+          $currentSource = Read-ExistingManifest -Release $currentRelease -Tag $currentTag -Directory $currentManifestDir
+          $currentPrepared = Get-ReleaseManifestPath -Directory $currentManifestDir
+          if ((Get-Item -LiteralPath $currentSource).Length -eq 0) {
+            [IO.File]::WriteAllBytes($currentPrepared, [IO.File]::ReadAllBytes($currentManifestPath))
+            $currentChanged = $true
+          } else {
+            $currentChanged = New-AdditiveReleaseManifest -SourcePath $currentSource -OutputPath $currentPrepared -NormalFilename $currentNormalName -NormalSha256 $currentNormalHash -RollbackFilename $currentRollbackName -RollbackSha256 $currentRollbackHash
+          }
+          $currentLines = @([IO.File]::ReadAllLines($currentPrepared))
+          if ($currentLines.Count -ne 2) { throw "Prepared Current manifest must contain exactly Normal and Rollback lines." }
+          $currentExpectedHashes = [hashtable]::new([StringComparer]::Ordinal)
+          $currentExpectedHashes[$currentNormalName] = $currentNormalHash
+          $currentExpectedHashes[$currentRollbackName] = $currentRollbackHash
+          $seenCurrent = [hashtable]::new([StringComparer]::Ordinal)
+          foreach ($line in $currentLines) {
+            if ($line -notmatch '^([0-9a-fA-F]{64})  (.+)$') { throw "Prepared Current manifest line is malformed." }
+            $name = $Matches[2]
+            if (-not $currentExpectedHashes.ContainsKey($name) -or $seenCurrent.ContainsKey($name)) { throw "Prepared Current manifest has an unexpected or duplicate line: $name" }
+            if ($Matches[1].ToLowerInvariant() -cne $currentExpectedHashes[$name]) { throw "Prepared Current manifest digest conflicts for $name" }
+            $seenCurrent[$name] = $true
+          }
+          if ($seenCurrent.Count -ne 2) { throw "Prepared Current manifest is incomplete." }
+          if ($currentChanged) {
+            & gh release upload $currentTag $currentPrepared --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Controlled Current manifest replacement failed." }
+          }
+
+          $currentRelease = Get-Release -Tag $currentTag
+          $actualNames = @($currentRelease.assets | ForEach-Object { $_.name })
+          if ($actualNames.Count -ne 3) { throw "Current release asset-name set is not exactly the required three assets." }
+          foreach ($name in $allowedCurrent) {
+            if (@($actualNames | Where-Object { $_ -ceq $name }).Count -ne 1) { throw "Current release is missing exact asset $name" }
+          }
+          Assert-GithubAsset -Asset (Find-Asset -Release $currentRelease -Name $currentNormalName) -Name $currentNormalName -ExpectedHash $currentNormalHash -ExpectedSize (Get-Item -LiteralPath $currentNormalPath).Length
+          Assert-GithubAsset -Asset (Find-Asset -Release $currentRelease -Name $currentRollbackName) -Name $currentRollbackName -ExpectedHash $currentRollbackHash -ExpectedSize (Get-Item -LiteralPath $currentRollbackPath).Length
+          $currentManifestHash = (Get-FileHash -LiteralPath $currentPrepared -Algorithm SHA256).Hash.ToLowerInvariant()
+          Assert-GithubAsset -Asset (Find-Asset -Release $currentRelease -Name "SHA256SUMS.txt") -Name "SHA256SUMS.txt" -ExpectedHash $currentManifestHash -ExpectedSize (Get-Item -LiteralPath $currentPrepared).Length
+
+          # Publication is deliberately the final operation, after every digest and asset-set assertion.
+          & gh release edit $currentTag --draft=false
+          if ($LASTEXITCODE -ne 0) { throw "Could not make the verified Current release public." }
+          $published = Get-Release -Tag $currentTag
+          if ($published.draft -or $published.prerelease) { throw "Current release is not public and stable after publication." }
+          $publishedNames = @($published.assets | ForEach-Object { $_.name })
+          if ($publishedNames.Count -ne 3) { throw "Published Current asset-name set changed unexpectedly." }
+          foreach ($name in $allowedCurrent) {
+            if (@($publishedNames | Where-Object { $_ -ceq $name }).Count -ne 1) { throw "Published Current release is missing exact asset $name" }
+          }
+          Write-Output "PASS: N-1 Rollback backfilled additively; Current Normal/Rollback/checksums verified and published after Smoke."
