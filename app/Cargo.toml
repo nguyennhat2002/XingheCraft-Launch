@@ -1,6 +1,6 @@
 [package]
 name = "xinghe-launcher"
-version = "0.13.13"
+version = "0.13.14"
 edition = "2024"
 authors = ["nguyennhat2002"]
 description = "Xinghe application catalog and GitHub update launcher"

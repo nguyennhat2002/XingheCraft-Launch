@@ -4568,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "xinghe-launcher"
-version = "0.13.13"
+version = "0.13.14"
 dependencies = [
  "arboard",
  "chrono",

@@ -555,11 +555,18 @@ jobs:
             return $true
           }
 
-          function Get-Release {
-            param([string]$Tag)
-            $json = & gh api -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "repos/$repository/releases/tags/$Tag"
-            if ($LASTEXITCODE -ne 0) { throw "Could not read GitHub release $Tag" }
-            return (ConvertFrom-JsonLines -Lines $json)
+          function Find-ReleaseByTag {
+            param([Parameter(Mandatory = $true)][string]$Tag)
+            # The tag endpoint returns 404 for drafts; the paginated list includes them.
+            $json = & gh api --paginate --slurp -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "repos/$repository/releases?per_page=100"
+            if ($LASTEXITCODE -ne 0) { throw "Could not list GitHub releases." }
+            $pages = ConvertFrom-JsonLines -Lines $json
+            foreach ($page in @($pages)) {
+              foreach ($release in @($page)) {
+                if ([string]$release.tag_name -ceq $Tag) { return $release }
+              }
+            }
+            return $null
           }
 
           function Find-Asset {
@@ -584,18 +591,6 @@ jobs:
             if ($digestMatch.Groups[1].Value.ToLowerInvariant() -cne $ExpectedHash) { throw "GitHub asset digest conflicts for $Name" }
           }
 
-          function Ensure-NoClobberAsset {
-            param([object]$Release, [string]$Tag, [string]$Name, [string]$Path, [string]$ExpectedHash)
-            $existing = Find-Asset -Release $Release -Name $Name
-            $size = (Get-Item -LiteralPath $Path).Length
-            if ($null -ne $existing) {
-              Assert-GithubAsset -Asset $existing -Name $Name -ExpectedHash $ExpectedHash -ExpectedSize $size
-              return
-            }
-            & gh release upload $Tag $Path
-            if ($LASTEXITCODE -ne 0) { throw "No-clobber upload failed for $Tag/$Name" }
-          }
-
           function Read-ExistingManifest {
             param([object]$Release, [string]$Tag, [string]$Directory)
             $asset = Find-Asset -Release $Release -Name "SHA256SUMS.txt"
@@ -618,14 +613,16 @@ jobs:
           }
 
           # Artifact identity/hash validation has already completed in the prior step.
-          $previousRelease = Get-Release -Tag $env:PREVIOUS_TAG
+          $previousRelease = Find-ReleaseByTag -Tag $env:PREVIOUS_TAG
+          if ($null -eq $previousRelease) { throw "N-1 release $env:PREVIOUS_TAG is missing." }
           if ($previousRelease.draft -or $previousRelease.prerelease) { throw "N-1 release must be public and stable." }
           $existingPreviousRollback = Find-Asset -Release $previousRelease -Name $env:PREVIOUS_ROLLBACK_NAME
           $previousRollbackSize = (Get-Item -LiteralPath $previousRollbackPath).Length
           if ($null -eq $existingPreviousRollback) {
             & gh release upload $env:PREVIOUS_TAG $previousRollbackPath
             if ($LASTEXITCODE -ne 0) { throw "Additive N-1 Rollback upload failed; no asset was replaced." }
-            $previousRelease = Get-Release -Tag $env:PREVIOUS_TAG
+            $previousRelease = Find-ReleaseByTag -Tag $env:PREVIOUS_TAG
+            if ($null -eq $previousRelease) { throw "N-1 release $env:PREVIOUS_TAG disappeared after the Rollback upload." }
             $existingPreviousRollback = Find-Asset -Release $previousRelease -Name $env:PREVIOUS_ROLLBACK_NAME
           }
           Assert-GithubAsset -Asset $existingPreviousRollback -Name $env:PREVIOUS_ROLLBACK_NAME -ExpectedHash $previousRollbackHash -ExpectedSize $previousRollbackSize
@@ -644,81 +641,83 @@ jobs:
             & gh release upload $env:PREVIOUS_TAG $previousPrepared --clobber
             if ($LASTEXITCODE -ne 0) { throw "Controlled N-1 manifest replacement failed." }
           }
-          $previousRelease = Get-Release -Tag $env:PREVIOUS_TAG
+          $previousRelease = Find-ReleaseByTag -Tag $env:PREVIOUS_TAG
+          if ($null -eq $previousRelease) { throw "N-1 release $env:PREVIOUS_TAG disappeared during manifest validation." }
           Assert-GithubAsset -Asset (Find-Asset -Release $previousRelease -Name $env:PREVIOUS_ROLLBACK_NAME) -Name $env:PREVIOUS_ROLLBACK_NAME -ExpectedHash $previousRollbackHash -ExpectedSize $previousRollbackSize
           $previousManifestHash = (Get-FileHash -LiteralPath $previousPrepared -Algorithm SHA256).Hash.ToLowerInvariant()
           Assert-GithubAsset -Asset (Find-Asset -Release $previousRelease -Name "SHA256SUMS.txt") -Name "SHA256SUMS.txt" -ExpectedHash $previousManifestHash -ExpectedSize (Get-Item -LiteralPath $previousPrepared).Length
 
-          $view = & gh release view $currentTag --json isDraft 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            & gh release create $currentTag --verify-tag --draft --title "Xinghe Launcher $currentTag" --generate-notes
-            if ($LASTEXITCODE -ne 0) { throw "Could not prepare Current release as a draft." }
-          } else {
-            $currentReleaseView = ConvertFrom-JsonLines -Lines $view
-            if (-not $currentReleaseView.isDraft) {
-              throw "Current release already exists but is not a private stable draft; refusing to mutate it."
-            }
-          }
-          $currentRelease = Get-Release -Tag $currentTag
-          if (-not $currentRelease.draft -or $currentRelease.prerelease) { throw "Current release is not a stable draft." }
-          $allowedCurrent = @($currentNormalName, $currentRollbackName, "SHA256SUMS.txt")
-          foreach ($asset in $currentRelease.assets) {
-            if ($asset.name -cnotin $allowedCurrent) { throw "Current draft has unexpected extra asset $($asset.name); refusing to delete it." }
-          }
+          $existingCurrent = Find-ReleaseByTag -Tag $currentTag
+          if ($null -ne $existingCurrent) { throw "Current release $currentTag already exists; refusing to mutate it." }
+
           $currentNormalHash = (Get-FileHash -LiteralPath $currentNormalPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $currentRollbackHash = (Get-FileHash -LiteralPath $currentRollbackPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          Ensure-NoClobberAsset -Release $currentRelease -Tag $currentTag -Name $currentNormalName -Path $currentNormalPath -ExpectedHash $currentNormalHash
-          Ensure-NoClobberAsset -Release $currentRelease -Tag $currentTag -Name $currentRollbackName -Path $currentRollbackPath -ExpectedHash $currentRollbackHash
-          $currentRelease = Get-Release -Tag $currentTag
-
-          $currentManifestDir = Join-Path $env:GITHUB_WORKSPACE "current-manifest"
-          New-Item -ItemType Directory -Path $currentManifestDir -Force | Out-Null
-          $currentSource = Read-ExistingManifest -Release $currentRelease -Tag $currentTag -Directory $currentManifestDir
-          $currentPrepared = Get-ReleaseManifestPath -Directory $currentManifestDir
-          if ((Get-Item -LiteralPath $currentSource).Length -eq 0) {
-            [IO.File]::WriteAllBytes($currentPrepared, [IO.File]::ReadAllBytes($currentManifestPath))
-            $currentChanged = $true
-          } else {
-            $currentChanged = New-AdditiveReleaseManifest -SourcePath $currentSource -OutputPath $currentPrepared -NormalFilename $currentNormalName -NormalSha256 $currentNormalHash -RollbackFilename $currentRollbackName -RollbackSha256 $currentRollbackHash
-          }
-          $currentLines = @([IO.File]::ReadAllLines($currentPrepared))
-          if ($currentLines.Count -ne 2) { throw "Prepared Current manifest must contain exactly Normal and Rollback lines." }
+          $currentManifestHash = (Get-FileHash -LiteralPath $currentManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $currentLines = @([IO.File]::ReadAllLines($currentManifestPath))
+          if ($currentLines.Count -ne 2) { throw "Build manifest must contain exactly Normal and Rollback lines." }
           $currentExpectedHashes = [hashtable]::new([StringComparer]::Ordinal)
           $currentExpectedHashes[$currentNormalName] = $currentNormalHash
           $currentExpectedHashes[$currentRollbackName] = $currentRollbackHash
           $seenCurrent = [hashtable]::new([StringComparer]::Ordinal)
           foreach ($line in $currentLines) {
-            if ($line -notmatch '^([0-9a-fA-F]{64})  (.+)$') { throw "Prepared Current manifest line is malformed." }
+            if ($line -notmatch '^([0-9a-fA-F]{64})  (.+)$') { throw "Build manifest line is malformed." }
             $name = $Matches[2]
-            if (-not $currentExpectedHashes.ContainsKey($name) -or $seenCurrent.ContainsKey($name)) { throw "Prepared Current manifest has an unexpected or duplicate line: $name" }
-            if ($Matches[1].ToLowerInvariant() -cne $currentExpectedHashes[$name]) { throw "Prepared Current manifest digest conflicts for $name" }
+            if (-not $currentExpectedHashes.ContainsKey($name) -or $seenCurrent.ContainsKey($name)) { throw "Build manifest has an unexpected or duplicate line: $name" }
+            if ($Matches[1].ToLowerInvariant() -cne $currentExpectedHashes[$name]) { throw "Build manifest digest conflicts for $name" }
             $seenCurrent[$name] = $true
           }
-          if ($seenCurrent.Count -ne 2) { throw "Prepared Current manifest is incomplete." }
-          if ($currentChanged) {
-            & gh release upload $currentTag $currentPrepared --clobber
-            if ($LASTEXITCODE -ne 0) { throw "Controlled Current manifest replacement failed." }
-          }
+          if ($seenCurrent.Count -ne 2) { throw "Build manifest is incomplete." }
 
-          $currentRelease = Get-Release -Tag $currentTag
+          # Draft creation carries all three verified assets; publication waits for verified digests.
+          & gh release create $currentTag $currentNormalPath $currentRollbackPath $currentManifestPath --verify-tag --draft --title "Xinghe Launcher $currentTag" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw "Could not prepare the verified Current release draft." }
+
+          $expectedCurrentAssets = [hashtable]::new([StringComparer]::Ordinal)
+          $expectedCurrentAssets[$currentNormalName] = @{ Hash = $currentNormalHash; Size = (Get-Item -LiteralPath $currentNormalPath).Length }
+          $expectedCurrentAssets[$currentRollbackName] = @{ Hash = $currentRollbackHash; Size = (Get-Item -LiteralPath $currentRollbackPath).Length }
+          $expectedCurrentAssets["SHA256SUMS.txt"] = @{ Hash = $currentManifestHash; Size = (Get-Item -LiteralPath $currentManifestPath).Length }
+
+          $currentRelease = $null
+          for ($attempt = 1; $attempt -le 30; $attempt++) {
+            $candidate = Find-ReleaseByTag -Tag $currentTag
+            if ($null -ne $candidate -and $candidate.draft -and -not $candidate.prerelease -and @($candidate.assets).Count -eq 3) {
+              $verified = $true
+              foreach ($name in $expectedCurrentAssets.Keys) {
+                $asset = Find-Asset -Release $candidate -Name $name
+                if ($null -eq $asset) { $verified = $false; break }
+                $digestMatch = [Regex]::Match([string]$asset.digest, '^sha256:([0-9a-fA-F]{64})$')
+                if (-not $digestMatch.Success) { $verified = $false; break }
+                if ($digestMatch.Groups[1].Value.ToLowerInvariant() -cne $expectedCurrentAssets[$name].Hash) { throw "GitHub asset digest conflicts for $name" }
+                $assetSize = 0L
+                if (-not [Int64]::TryParse([string]$asset.size, [ref]$assetSize) -or $assetSize -ne [Int64]$expectedCurrentAssets[$name].Size) { throw "GitHub asset size conflicts for $name" }
+              }
+              if ($verified) { $currentRelease = $candidate; break }
+            }
+            Start-Sleep -Seconds 3
+          }
+          if ($null -eq $currentRelease) { throw "Timed out waiting for the verified Current draft assets and digests." }
           $actualNames = @($currentRelease.assets | ForEach-Object { $_.name })
           if ($actualNames.Count -ne 3) { throw "Current release asset-name set is not exactly the required three assets." }
-          foreach ($name in $allowedCurrent) {
+          foreach ($name in @($currentNormalName, $currentRollbackName, "SHA256SUMS.txt")) {
             if (@($actualNames | Where-Object { $_ -ceq $name }).Count -ne 1) { throw "Current release is missing exact asset $name" }
           }
-          Assert-GithubAsset -Asset (Find-Asset -Release $currentRelease -Name $currentNormalName) -Name $currentNormalName -ExpectedHash $currentNormalHash -ExpectedSize (Get-Item -LiteralPath $currentNormalPath).Length
-          Assert-GithubAsset -Asset (Find-Asset -Release $currentRelease -Name $currentRollbackName) -Name $currentRollbackName -ExpectedHash $currentRollbackHash -ExpectedSize (Get-Item -LiteralPath $currentRollbackPath).Length
-          $currentManifestHash = (Get-FileHash -LiteralPath $currentPrepared -Algorithm SHA256).Hash.ToLowerInvariant()
-          Assert-GithubAsset -Asset (Find-Asset -Release $currentRelease -Name "SHA256SUMS.txt") -Name "SHA256SUMS.txt" -ExpectedHash $currentManifestHash -ExpectedSize (Get-Item -LiteralPath $currentPrepared).Length
 
           # Publication is deliberately the final operation, after every digest and asset-set assertion.
-          & gh release edit $currentTag --draft=false
+          & gh api --method PATCH -F draft=false "repos/$repository/releases/$($currentRelease.id)"
           if ($LASTEXITCODE -ne 0) { throw "Could not make the verified Current release public." }
-          $published = Get-Release -Tag $currentTag
-          if ($published.draft -or $published.prerelease) { throw "Current release is not public and stable after publication." }
+          $published = $null
+          for ($attempt = 1; $attempt -le 20; $attempt++) {
+            $candidate = Find-ReleaseByTag -Tag $currentTag
+            if ($null -ne $candidate -and -not $candidate.draft -and -not $candidate.prerelease -and @($candidate.assets).Count -eq 3) { $published = $candidate; break }
+            Start-Sleep -Seconds 3
+          }
+          if ($null -eq $published) { throw "Current release is not public and stable after publication." }
           $publishedNames = @($published.assets | ForEach-Object { $_.name })
           if ($publishedNames.Count -ne 3) { throw "Published Current asset-name set changed unexpectedly." }
-          foreach ($name in $allowedCurrent) {
+          foreach ($name in @($currentNormalName, $currentRollbackName, "SHA256SUMS.txt")) {
             if (@($publishedNames | Where-Object { $_ -ceq $name }).Count -ne 1) { throw "Published Current release is missing exact asset $name" }
           }
+          Assert-GithubAsset -Asset (Find-Asset -Release $published -Name $currentNormalName) -Name $currentNormalName -ExpectedHash $currentNormalHash -ExpectedSize [Int64]$expectedCurrentAssets[$currentNormalName].Size
+          Assert-GithubAsset -Asset (Find-Asset -Release $published -Name $currentRollbackName) -Name $currentRollbackName -ExpectedHash $currentRollbackHash -ExpectedSize [Int64]$expectedCurrentAssets[$currentRollbackName].Size
+          Assert-GithubAsset -Asset (Find-Asset -Release $published -Name "SHA256SUMS.txt") -Name "SHA256SUMS.txt" -ExpectedHash $currentManifestHash -ExpectedSize [Int64]$expectedCurrentAssets["SHA256SUMS.txt"].Size
           Write-Output "PASS: N-1 Rollback backfilled additively; Current Normal/Rollback/checksums verified and published after Smoke."
