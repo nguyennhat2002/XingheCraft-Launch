@@ -14,7 +14,8 @@ param(
     [string]$ExpectedPreviousVersion,
     [Parameter(Mandatory = $true)]
     [string]$WorkDir,
-    [string]$WixCache = (Join-Path $env:LOCALAPPDATA "XingheBuildTools")
+    [string]$WixCache = (Join-Path $env:LOCALAPPDATA "XingheBuildTools"),
+    [string]$SoftwareOpenGlDir = ""
 )
 
 Set-StrictMode -Version Latest
@@ -259,6 +260,25 @@ function Get-MsiPayloadHash {
     }
 }
 
+function Install-SoftwareOpenGl {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$InstallExe
+    )
+    $installDir = Split-Path -Parent $InstallExe
+    if (-not (Test-Path -LiteralPath $installDir -PathType Container)) {
+        throw "Software OpenGL install directory is missing: $installDir"
+    }
+    foreach ($name in @("opengl32.dll", "libgallium_wgl.dll")) {
+        $source = Join-Path $SourceDir $name
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            throw "Software OpenGL runtime is missing $name in $SourceDir"
+        }
+        Copy-Item -LiteralPath $source -Destination (Join-Path $installDir $name) -Force
+    }
+    [IO.File]::WriteAllText("$InstallExe.local", "", (New-Object Text.UTF8Encoding($false)))
+}
+
 function Quote-WindowsArgument {
     param([Parameter(Mandatory = $true)][string]$Value)
     if ($Value.Contains('"')) { throw "Quotes are not supported in smoke command arguments." }
@@ -451,6 +471,11 @@ $previousNormalFull = Resolve-RootedFullPath -Path $PreviousNormalMsi -Label "Pr
 $previousRollbackFull = Resolve-RootedFullPath -Path $PreviousRollbackMsi -Label "PreviousRollbackMsi"
 $workDirFull = Resolve-RootedFullPath -Path $WorkDir -Label "WorkDir"
 $wixCacheFull = Resolve-RootedFullPath -Path $WixCache -Label "WixCache"
+$softwareOpenGlFull = if ([string]::IsNullOrWhiteSpace($SoftwareOpenGlDir)) {
+    $null
+} else {
+    Resolve-RootedFullPath -Path $SoftwareOpenGlDir -Label "SoftwareOpenGlDir"
+}
 $currentVersion = ConvertTo-StableVersion -Value $ExpectedCurrentVersion
 $previousVersion = ConvertTo-StableVersion -Value $ExpectedPreviousVersion
 if ($previousVersion -ge $currentVersion) { throw "Previous version must be strictly lower than Current version." }
@@ -467,6 +492,13 @@ if ($WhatIfPreference) {
 foreach ($path in @($currentNormalFull, $currentRollbackFull, $previousNormalFull, $previousRollbackFull)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "MSI not found: $path" }
 }
+if ($null -ne $softwareOpenGlFull) {
+    foreach ($name in @("opengl32.dll", "libgallium_wgl.dll")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $softwareOpenGlFull $name) -PathType Leaf)) {
+            throw "Software OpenGL runtime is missing $name in $softwareOpenGlFull"
+        }
+    }
+}
 
 $script:RunDir = $null
 $script:LogDir = $null
@@ -476,6 +508,13 @@ $transcriptStarted = $false
 $succeeded = $false
 $previousDataDir = [Environment]::GetEnvironmentVariable("XINGHE_DATA_DIR", "Process")
 $failureScreenshot = $null
+$softwareGlNames = @("GALLIUM_DRIVER", "LIBGL_ALWAYS_SOFTWARE", "MESA_GL_VERSION_OVERRIDE")
+$previousSoftwareGl = @{}
+if ($null -ne $softwareOpenGlFull) {
+    foreach ($name in $softwareGlNames) {
+        $previousSoftwareGl[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
+    }
+}
 
 if (-not (Test-Path -LiteralPath $workDirFull -PathType Container)) {
     if (Test-Path -LiteralPath $workDirFull) { throw "WorkDir exists but is not a directory: $workDirFull" }
@@ -587,10 +626,17 @@ public static class XingheSmokeNative {
     Write-SmokeSeedState -DataDir $dataDir -Sentinel $sentinel
     [Environment]::SetEnvironmentVariable("XINGHE_DATA_DIR", $dataDir, "Process")
     Write-Output "Temporary XINGHE_DATA_DIR: $dataDir"
+    if ($null -ne $softwareOpenGlFull) {
+        $env:GALLIUM_DRIVER = "llvmpipe"
+        $env:LIBGL_ALWAYS_SOFTWARE = "1"
+        $env:MESA_GL_VERSION_OVERRIDE = "4.5"
+        Write-Output "Using Mesa software OpenGL from $softwareOpenGlFull"
+    }
 
     Write-Output "SMOKE stage: install and start N-1 Normal"
     Invoke-MsiInstall -MsiPath $previousNormalFull -LogPath (Join-Path $script:LogDir "install-previous-normal.log") -Operation "install Previous Normal"
     Assert-InstalledPayload -ExpectedHash $payloadHashes.PreviousNormal -ExpectedVersion $ExpectedPreviousVersion -Label "Previous Normal" -ExePath $installedExe
+    if ($null -ne $softwareOpenGlFull) { Install-SoftwareOpenGl -SourceDir $softwareOpenGlFull -InstallExe $installedExe }
     $previousProcess = Start-Launcher -ExePath $installedExe -Arguments @("--background", "--offline") -Label "previous-normal"
     [void](Wait-ForIpc -Process $previousProcess -Label "Previous Normal")
     if (-not (Test-SmokeSentinel -DataDir $dataDir -Sentinel $sentinel)) { throw "Previous Normal lost the state sentinel." }
@@ -598,6 +644,7 @@ public static class XingheSmokeNative {
     Write-Output "SMOKE stage: install Current Normal while N-1 is running"
     Invoke-MsiInstall -MsiPath $currentNormalFull -LogPath (Join-Path $script:LogDir "install-current-normal.log") -Operation "install Current Normal"
     Assert-InstalledPayload -ExpectedHash $payloadHashes.CurrentNormal -ExpectedVersion $ExpectedCurrentVersion -Label "Current Normal" -ExePath $installedExe
+    if ($null -ne $softwareOpenGlFull) { Install-SoftwareOpenGl -SourceDir $softwareOpenGlFull -InstallExe $installedExe }
     Invoke-CleanQuit -ExePath $installedExe -Process $previousProcess -Label "Previous Normal"
 
     Write-Output "SMOKE stage: start Current and prove second-process reopen"
@@ -612,6 +659,7 @@ public static class XingheSmokeNative {
     Write-Output "SMOKE stage: install N-1 Rollback while Current is running"
     Invoke-MsiInstall -MsiPath $previousRollbackFull -LogPath (Join-Path $script:LogDir "install-previous-rollback.log") -Operation "install Previous Rollback"
     Assert-InstalledPayload -ExpectedHash $payloadHashes.PreviousRollback -ExpectedVersion $ExpectedPreviousVersion -Label "Previous Rollback" -ExePath $installedExe
+    if ($null -ne $softwareOpenGlFull) { Install-SoftwareOpenGl -SourceDir $softwareOpenGlFull -InstallExe $installedExe }
     Invoke-CleanQuit -ExePath $installedExe -Process $currentProcess -Label "Current Normal"
 
     Write-Output "SMOKE stage: start and verify Previous Rollback"
@@ -655,6 +703,16 @@ public static class XingheSmokeNative {
         try { $entry[2].Dispose() } catch { }
     }
     foreach ($process in $script:OwnedProcesses) { try { $process.Dispose() } catch { } }
+    if ($null -ne $softwareOpenGlFull) {
+        foreach ($name in $softwareGlNames) {
+            $previous = $previousSoftwareGl[$name]
+            if ([string]::IsNullOrEmpty($previous)) {
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous, "Process")
+            }
+        }
+    }
     [Environment]::SetEnvironmentVariable("XINGHE_DATA_DIR", $previousDataDir, "Process")
     if ($transcriptStarted) { try { Stop-Transcript | Out-Null } catch { } }
     if ($succeeded) {

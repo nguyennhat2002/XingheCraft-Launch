@@ -133,6 +133,34 @@ jobs:
             if (-not (Test-Path -LiteralPath (Join-Path $wixDir $tool) -PathType Leaf)) { throw "Missing verified WiX tool: $tool" }
           }
 
+      - name: Provision Mesa software OpenGL
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $archiveUrl = "https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z"
+          $expectedHash = "64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1"
+          $cache = Join-Path $env:LOCALAPPDATA "XingheBuildTools/mesa-26.3.1"
+          $archive = Join-Path $cache "mesa3d-26.3.1-release-msvc.7z"
+          $runtime = Join-Path $cache "x64"
+          $required = @("opengl32.dll", "libgallium_wgl.dll")
+          New-Item -ItemType Directory -Path $cache -Force | Out-Null
+          if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
+            Invoke-WebRequest -UseBasicParsing -Uri $archiveUrl -OutFile $archive
+          }
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expectedHash) {
+            throw "Mesa archive SHA-256 mismatch"
+          }
+          $missing = @($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $runtime $_) -PathType Leaf) })
+          if ($missing.Count -gt 0) {
+            New-Item -ItemType Directory -Path $runtime -Force | Out-Null
+            & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $cache x64/opengl32.dll x64/libgallium_wgl.dll
+            if ($LASTEXITCODE -ne 0) { throw "Mesa archive extraction failed with exit code $LASTEXITCODE" }
+          }
+          foreach ($name in $required) {
+            if (-not (Test-Path -LiteralPath (Join-Path $runtime $name) -PathType Leaf)) { throw "Mesa runtime is missing $name" }
+          }
+          "MESA_DIR=$runtime" >> $env:GITHUB_ENV
+
       - name: Download and verify exact Build artifact
         uses: actions/download-artifact@v4
         with:
@@ -306,7 +334,8 @@ jobs:
             -ExpectedCurrentVersion $env:RELEASE_VERSION `
             -ExpectedPreviousVersion $env:PREVIOUS_VERSION `
             -WorkDir (Join-Path $env:GITHUB_WORKSPACE "smoke-work") `
-            -WixCache (Join-Path $env:LOCALAPPDATA "XingheBuildTools")
+            -WixCache (Join-Path $env:LOCALAPPDATA "XingheBuildTools") `
+            -SoftwareOpenGlDir $env:MESA_DIR
 
       - name: Upload smoke logs and failure screenshot
         if: always()
