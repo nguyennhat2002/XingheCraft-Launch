@@ -262,6 +262,30 @@ pub fn select_asset<'a>(release: &'a Release, format: &str) -> Option<&'a Asset>
                 || n.contains("pc-windows"))
     })
 }
+pub fn fallback_package_format(format: &str) -> Option<&'static str> {
+    match format {
+        "msi" => Some("portable"),
+        "portable" | "zip" => Some("msi"),
+        _ => None,
+    }
+}
+
+pub fn install_format(
+    release: &Release,
+    preferred: &str,
+    installed_kind: Option<&str>,
+) -> Option<String> {
+    if let Some(kind) = installed_kind {
+        return select_asset(release, kind).map(|_| kind.to_owned());
+    }
+    if select_asset(release, preferred).is_some() {
+        return Some(preferred.to_owned());
+    }
+    fallback_package_format(preferred)
+        .filter(|format| select_asset(release, format).is_some())
+        .map(str::to_owned)
+}
+
 fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
 }
@@ -3667,6 +3691,42 @@ mod tests {
             .is_none()
         );
     }
+    #[test]
+    fn install_format_keeps_the_installed_format_and_falls_back_on_first_install() {
+        let both = release(&["app-windows-x64.msi", "app-windows-x64.zip"]);
+        let msi_only = release(&["app-windows-x64.msi"]);
+        let zip_only = release(&["app-windows-x64.zip"]);
+        assert_eq!(
+            install_format(&both, "portable", Some("msi")).as_deref(),
+            Some("msi")
+        );
+        assert_eq!(
+            install_format(&both, "msi", Some("portable")).as_deref(),
+            Some("portable")
+        );
+        assert_eq!(
+            install_format(&msi_only, "portable", Some("portable")),
+            None
+        );
+        assert_eq!(
+            install_format(&zip_only, "msi", None).as_deref(),
+            Some("portable")
+        );
+        assert_eq!(
+            install_format(&msi_only, "portable", None).as_deref(),
+            Some("msi")
+        );
+        assert_eq!(
+            install_format(&release(&["app-linux-x64.zip"]), "msi", None),
+            None
+        );
+        assert_eq!(install_format(&both, "msi", None).as_deref(), Some("msi"));
+        assert_eq!(
+            install_format(&both, "portable", None).as_deref(),
+            Some("portable")
+        );
+    }
+
     #[test]
     fn urls_confined() {
         assert!(safe_url(

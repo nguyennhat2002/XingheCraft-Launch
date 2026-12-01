@@ -831,15 +831,20 @@ impl Launcher {
             self.message(error, true);
             return;
         }
+        let installed_kind = self.state.installed.get(id).map(|i| i.kind.clone());
         let mut settings = self.state.settings.clone();
         if let Some(installed) = self.state.installed.get(id) {
-            settings.package_format = installed.kind.clone();
             settings.install_dir = installed.root.clone();
         }
-        if backend::select_asset(&release, &settings.package_format).is_none() {
+        let Some(format) = backend::install_format(
+            &release,
+            &settings.package_format,
+            installed_kind.as_deref(),
+        ) else {
             self.message("This release has no matching Windows x64 package. Choose another release or package format.".into(),true);
             return;
-        }
+        };
+        settings.package_format = format;
         let control = Arc::new(TransferControl::default());
         if let Err(error) = backend::spawn_install(
             id,

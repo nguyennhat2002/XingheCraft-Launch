@@ -61,6 +61,9 @@ Each app lives in its own public GitHub repository and publishes normal GitHub R
   per build so the launcher can detect and upgrade the installed copy.
 - Portable ZIP packages are extracted into a launcher-managed folder named after
   `technical_name`; updates swap that folder with recovery on interruption.
+- On a first install the launcher uses the format selected in Settings and falls back to the
+  other supported format when the release ships only one. Updates stay in the format of the
+  installed copy; a release that drops that format fails closed instead of migrating silently.
 
 ## Adding the first app
 
