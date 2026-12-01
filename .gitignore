@@ -26,6 +26,12 @@
 /build-activity.log
 *.log
 
+# Internal reports, research and design evidence (kept local only)
+*_REPORT.md
+/.superpowers/
+/docs/superpowers/
+/vibe_images/
+
 # Local credentials and signing material
 .env
 .env.*
