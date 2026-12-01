@@ -3,28 +3,45 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 pub const LAUNCHER_ID: &str = "xinghe-launcher";
 pub const DEFAULT_SELF_UPDATE_REPO: &str = "nguyennhat2002/XingheCraft-Launch";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogApp {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub technical_name: &'static str,
-    pub repo: &'static str,
-    pub tagline: &'static str,
-    pub description: &'static str,
+    pub id: String,
+    pub name: String,
+    pub technical_name: String,
+    pub repo: String,
+    pub tagline: String,
+    pub description: String,
     pub color: [u8; 3],
     pub community: bool,
 }
-static CATALOG: [CatalogApp; 0] = [];
-pub fn catalog() -> &'static [CatalogApp] {
-    &CATALOG
+
+static CATALOG: OnceLock<RwLock<Arc<Vec<CatalogApp>>>> = OnceLock::new();
+
+fn catalog_store() -> &'static RwLock<Arc<Vec<CatalogApp>>> {
+    CATALOG.get_or_init(|| RwLock::new(Arc::new(Vec::new())))
 }
-pub fn app(id: &str) -> Option<&'static CatalogApp> {
-    CATALOG.iter().find(|a| a.id == id)
+
+pub fn catalog() -> Arc<Vec<CatalogApp>> {
+    catalog_store()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+pub fn app(id: &str) -> Option<CatalogApp> {
+    catalog().iter().find(|a| a.id == id).cloned()
+}
+
+pub fn set_catalog(apps: Vec<CatalogApp>) {
+    *catalog_store()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(apps);
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Asset {

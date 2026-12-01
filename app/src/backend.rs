@@ -340,7 +340,7 @@ fn history(c: &Client, a: &CatalogApp) -> Result<Vec<Release>, String> {
     Ok(values
         .iter()
         .filter(|v| v["draft"] != true)
-        .filter_map(|v| parse_release(v, a.repo, false).ok())
+        .filter_map(|v| parse_release(v, &a.repo, false).ok())
         .collect())
 }
 fn matches_track(r: &Release, s: &Settings, id: &str) -> bool {
@@ -352,10 +352,10 @@ fn matches_track(r: &Release, s: &Settings, id: &str) -> bool {
     }
 }
 fn github_selected(c: &Client, a: &CatalogApp, s: &Settings) -> Result<Release, String> {
-    if s.tracks.get(a.id).is_some_and(|t| t == "pinned") {
+    if s.tracks.get(&a.id).is_some_and(|t| t == "pinned") {
         let tag = s
             .pinned
-            .get(a.id)
+            .get(&a.id)
             .filter(|t| !t.is_empty())
             .ok_or("No pinned tag configured")?;
         let mut url = reqwest::Url::parse(&format!(
@@ -373,7 +373,7 @@ fn github_selected(c: &Client, a: &CatalogApp, s: &Settings) -> Result<Release, 
             .and_then(|r| r.error_for_status())
             .and_then(|r| r.json())
             .map_err(|e| e.to_string())?;
-        let r = parse_release(&v, a.repo, false)?;
+        let r = parse_release(&v, &a.repo, false)?;
         if v["draft"] == true || r.tag != *tag {
             return Err("Pinned release does not match requested tag".into());
         }
@@ -381,7 +381,7 @@ fn github_selected(c: &Client, a: &CatalogApp, s: &Settings) -> Result<Release, 
     }
     history(c, a)?
         .into_iter()
-        .find(|r| matches_track(r, s, a.id))
+        .find(|r| matches_track(r, s, &a.id))
         .ok_or("No release matches this track".into())
 }
 pub fn spawn_history(
@@ -394,7 +394,7 @@ pub fn spawn_history(
     spawn(move || {
         let result = model::app(&id)
             .ok_or("Unknown application".into())
-            .and_then(|a| client().and_then(|c| history(&c, a)));
+            .and_then(|a| client().and_then(|c| history(&c, &a)));
         let (releases, error) = match result {
             Ok(r) => (r, None),
             Err(e) => (vec![], Some(e)),
@@ -447,7 +447,7 @@ fn spawn_check_inner(
             };
             let _ = tx.send(Event::Release {
                 generation,
-                id: a.id.into(),
+                id: a.id.clone(),
                 release,
                 error,
             });
@@ -744,7 +744,7 @@ fn discover_catalog_with_registration(
                                 }
                             };
                             found.insert(
-                                a.id.into(),
+                                a.id.clone(),
                                 Installed {
                                     version,
                                     exe,
@@ -774,8 +774,11 @@ fn discover_catalog_with_registration(
         if include_system {
             recovery_bases.push(model::data_dir().join("apps"));
         }
-        if let Some(installed) = state.installed.get(a.id)
-            && installed.root.file_name().is_some_and(|name| name == a.id)
+        if let Some(installed) = state.installed.get(&a.id)
+            && installed
+                .root
+                .file_name()
+                .is_some_and(|name| name.to_str() == Some(a.id.as_str()))
             && let Some(parent) = installed.root.parent()
         {
             recovery_bases.push(parent.to_owned());
@@ -784,13 +787,13 @@ fn discover_catalog_with_registration(
             if base.join(format!(".{}-previous", a.id)).exists() {
                 match recover_portable(&base, a) {
                     Ok(Some(quarantine)) => recovery.push(RecoveryNotice {
-                        id: a.id.into(),
+                        id: a.id.clone(),
                         preserved: vec![quarantine],
                         error: None,
                     }),
                     Ok(None) => {}
                     Err(error) => recovery.push(RecoveryNotice {
-                        id: a.id.into(),
+                        id: a.id.clone(),
                         preserved: Vec::new(),
                         error: Some(error),
                     }),
@@ -808,15 +811,15 @@ fn discover_catalog_with_registration(
         }
     }
     for a in catalog {
-        if found.contains_key(a.id) {
+        if found.contains_key(&a.id) {
             continue;
         }
         for base in &bases {
-            for folder in [a.id, a.technical_name] {
+            for folder in [a.id.as_str(), a.technical_name.as_str()] {
                 let root = base.join(folder);
                 if let Some(exe) = find_exe(&root, a) {
                     found.insert(
-                        a.id.into(),
+                        a.id.clone(),
                         Installed {
                             version: String::new(),
                             exe,
@@ -890,7 +893,7 @@ fn discover_catalog_serialized_with_registration<R>(
 
 #[cfg(test)]
 fn discover<R>(state: &State, complete: impl FnOnce(DiscoveryResult) -> R) -> R {
-    discover_catalog_serialized(state, model::catalog(), true, None, None, complete)
+    discover_catalog_serialized(state, &model::catalog(), true, None, None, complete)
 }
 
 #[cfg(test)]
@@ -919,7 +922,7 @@ fn spawn_discover_inner(
     spawn(move || {
         discover_catalog_serialized_with_registration(
             &state,
-            model::catalog(),
+            &model::catalog(),
             include_system,
             registration,
             None,
@@ -2456,7 +2459,7 @@ fn write_package_manifest(
     let manifest =
         ManagedManifest::from_paths(files.into_iter().collect(), dirs.into_iter().collect())?;
     let bytes =
-        serde_json::to_vec(&manifest.value(app.id, &release.tag)).map_err(|e| e.to_string())?;
+        serde_json::to_vec(&manifest.value(&app.id, &release.tag)).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err("Generated package manifest exceeds the size limit".into());
     }
@@ -2493,21 +2496,21 @@ fn unique_sibling(base: &Path, prefix: &str) -> Result<PathBuf, String> {
 /// Ownership, direct-child containment, and no-link scans are checked before any rename.
 fn recover_portable(base: &Path, app: &CatalogApp) -> Result<Option<PathBuf>, String> {
     safe_directory(base)?;
-    let root = base.join(app.id);
+    let root = base.join(&app.id);
     let backup = base.join(format!(".{}-previous", app.id));
     if !path_present(&backup)? {
         return Ok(None);
     }
-    validate_owned_directory(&backup, base, app.id)?;
+    validate_owned_directory(&backup, base, &app.id)?;
     scan_tree(&backup)?;
     if path_present(&root)? {
         if root
             .file_name()
-            .is_none_or(|name| name != std::ffi::OsStr::new(app.id))
+            .is_none_or(|name| name != std::ffi::OsStr::new(&app.id))
         {
             return Err("Package root has an unexpected name".into());
         }
-        validate_owned_directory(&root, base, app.id)?;
+        validate_owned_directory(&root, base, &app.id)?;
         scan_tree(&root)?;
         let quarantine = unique_sibling(base, &format!(".{}-quarantine-", app.id))?;
         rename_package(&backup, &quarantine)
@@ -2709,7 +2712,11 @@ fn portable(
 ) -> Result<(Installed, Vec<PathBuf>), String> {
     let base = if settings.install_dir.as_os_str().is_empty() {
         model::data_dir().join("apps")
-    } else if settings.install_dir.file_name().is_some_and(|n| n == a.id) {
+    } else if settings
+        .install_dir
+        .file_name()
+        .is_some_and(|n| n.to_str() == Some(a.id.as_str()))
+    {
         settings
             .install_dir
             .parent()
@@ -2749,17 +2756,17 @@ fn portable(
         let relative_exe =
             normalized_relative_path(exe.strip_prefix(stage.path()).map_err(|e| e.to_string())?)?;
         let new_manifest = write_package_manifest(stage.path(), a, release)?;
-        let root = base.join(a.id);
+        let root = base.join(&a.id);
         let backup = base.join(format!(".{}-previous", a.id));
         let root_present = path_present(&root)?;
         if root_present {
             if root
                 .file_name()
-                .is_none_or(|name| name != std::ffi::OsStr::new(a.id))
+                .is_none_or(|name| name != std::ffi::OsStr::new(&a.id))
             {
                 return Err("Package root has an unexpected name".into());
             }
-            let (canonical_root, old_manifest) = validate_owned_directory(&root, &base, a.id)?;
+            let (canonical_root, old_manifest) = validate_owned_directory(&root, &base, &a.id)?;
             let old_entries = scan_tree(&root)?;
             if let PackageManifest::Managed(old_manifest) = old_manifest {
                 validate_update_collisions(&old_entries, &old_manifest, &new_manifest)?;
@@ -3052,11 +3059,11 @@ pub fn spawn_install(
             let a = model::app(&id).ok_or("Unknown application")?;
             let asset = select_asset(&release, &settings.package_format)
                 .ok_or("No Windows x64 package in this release")?;
-            if !safe_url(&asset.url, a.repo) {
+            if !safe_url(&asset.url, &a.repo) {
                 return Err("Package URL is outside the application repository".into());
             }
             let c = client()?;
-            let checksum = resolve_package_checksum(&c, &release, asset, a.repo)?;
+            let checksum = resolve_package_checksum(&c, &release, asset, &a.repo)?;
             let dir = model::data_dir().join("downloads").join(&id);
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let key = package_cache_key(asset, &checksum);
@@ -3090,7 +3097,7 @@ pub fn spawn_install(
                 phase: "Installing".into(),
             });
             if settings.package_format != "msi" {
-                let (installed, preserved) = portable(&path, a, &release, &settings)?;
+                let (installed, preserved) = portable(&path, &a, &release, &settings)?;
                 return Ok((installed, preserved, Vec::new()));
             }
             let mut command = std::process::Command::new(msiexec());
@@ -3114,7 +3121,7 @@ pub fn spawn_install(
             }
             msi_install_outcome(
                 &id,
-                discover_catalog_locked(&State::default(), model::catalog(), true),
+                discover_catalog_locked(&State::default(), &model::catalog(), true),
             )
         })();
         let event = match result {
@@ -3627,12 +3634,12 @@ mod tests {
     }
     fn app_fixture() -> CatalogApp {
         CatalogApp {
-            id: "test-app",
-            name: "Test App",
-            technical_name: "Test App",
-            repo: "owner/test-app",
-            tagline: "Test fixture.",
-            description: "Test fixture.",
+            id: "test-app".into(),
+            name: "Test App".into(),
+            technical_name: "Test App".into(),
+            repo: "owner/test-app".into(),
+            tagline: "Test fixture.".into(),
+            description: "Test fixture.".into(),
             color: [90, 120, 180],
             community: false,
         }
@@ -5674,7 +5681,7 @@ mod tests {
         };
         let quarantine = d.path().join(".other-app-quarantine-123");
         let discovery = DiscoveryResult {
-            installed: BTreeMap::from([(app.id.into(), installed.clone())]),
+            installed: BTreeMap::from([(app.id.clone(), installed.clone())]),
             recovery: vec![
                 RecoveryNotice {
                     id: "other-app".into(),
@@ -5691,7 +5698,7 @@ mod tests {
             confirmed_removed: BTreeSet::new(),
         };
 
-        let (result, preserved, recovery) = msi_install_outcome(app.id, discovery).unwrap();
+        let (result, preserved, recovery) = msi_install_outcome(&app.id, discovery).unwrap();
 
         assert_eq!(result.version, installed.version);
         assert!(preserved.is_empty());
@@ -5722,7 +5729,7 @@ mod tests {
             confirmed_removed: BTreeSet::new(),
         };
 
-        let error = msi_install_outcome(app.id, discovery).unwrap_err();
+        let error = msi_install_outcome(&app.id, discovery).unwrap_err();
 
         assert!(error.message.contains("no executable was detected"));
         assert_eq!(error.recovery.len(), 2);
@@ -5745,16 +5752,17 @@ mod tests {
         let root = installed.root.clone();
         let backup = base.join(".test-app-previous");
         let mut state = State::default();
-        state.installed.insert(app.id.into(), installed);
+        state.installed.insert(app.id.clone(), installed);
         let new_zip = d.path().join("new.zip");
         write_package_zip(&new_zip, &[("TestApp.exe", b"new executable")]);
         settings.install_dir = root.clone();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let update_root = root.clone();
+        let app_for_update = app.clone();
         let update = thread::spawn(move || {
             let _mutation = PACKAGE_MUTATION.lock().unwrap_or_else(|e| e.into_inner());
             pause_package_rename_to_once(&update_root, release_rx);
-            portable(&new_zip, &app, &release_tag("v2.0.0"), &settings)
+            portable(&new_zip, &app_for_update, &release_tag("v2.0.0"), &settings)
         });
 
         // Wait until live -> previous has completed. The update remains paused
@@ -5771,7 +5779,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
         let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
-        spawn_discover_catalog(state, vec![app], tx, blocked_tx, acquired_tx);
+        spawn_discover_catalog(state, vec![app.clone()], tx, blocked_tx, acquired_tx);
         let reached_lock = blocked_rx.recv_timeout(Duration::from_secs(5)).is_ok();
         assert!(reached_lock, "discovery did not wait for the package lock");
         assert!(
@@ -5802,7 +5810,7 @@ mod tests {
         else {
             panic!("expected discovery result");
         };
-        assert!(installed.contains_key(app.id));
+        assert!(installed.contains_key(&app.id));
         assert!(complete);
         assert!(confirmed_removed.is_empty());
         assert_eq!(recovery.len(), 1);
@@ -5954,9 +5962,9 @@ mod tests {
         let base = d.path().join("apps");
         fs::create_dir(&base).unwrap();
         let app = app_fixture();
-        let mut other = app;
-        other.id = "other-app";
-        other.technical_name = "Other App";
+        let mut other = app.clone();
+        other.id = "other-app".into();
+        other.technical_name = "Other App".into();
         let root = base.join("test-app");
         let backup = base.join(".test-app-previous");
         h4r_a_write_owned(&root, "test-app", "TestApp.exe", b"current");
@@ -5968,9 +5976,9 @@ mod tests {
         let mut state = State::default();
         state
             .installed
-            .insert(app.id.into(), installed_fixture(&root));
+            .insert(app.id.clone(), installed_fixture(&root));
         state.installed.insert(
-            other.id.into(),
+            other.id.clone(),
             Installed {
                 version: "v1.0.0".into(),
                 exe: other_root.join("other-app.exe"),
@@ -5981,10 +5989,10 @@ mod tests {
             },
         );
 
-        let result = discover_catalog(&state, &[other, app]);
+        let result = discover_catalog(&state, &[other.clone(), app.clone()]);
 
-        assert!(result.installed.contains_key(app.id));
-        assert!(result.installed.contains_key(other.id));
+        assert!(result.installed.contains_key(&app.id));
+        assert!(result.installed.contains_key(&other.id));
         assert_eq!(result.recovery.len(), 2);
         assert_eq!(result.recovery[0].id, other.id);
         assert!(result.recovery[0].preserved.is_empty());

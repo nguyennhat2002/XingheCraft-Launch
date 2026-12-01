@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod catalog;
 mod desktop;
 // Task 7 keeps RollingLog and write_snapshot for its inline tests. They share
 // this production module, so only non-test builds need the dead-code allowance.

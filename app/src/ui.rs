@@ -1,5 +1,5 @@
 use crate::{
-    Options,
+    Options, catalog,
     desktop::{self, Desktop, DesktopEvent},
     diagnostics, i18n,
     scheduler::{self, SchedulerInput},
@@ -97,6 +97,7 @@ impl InitialState {
             });
         }
 
+        model::set_catalog(catalog::load_cache(&real_data).unwrap_or_default());
         let (mut state, error) = match State::load(&real_data) {
             Ok(state) => (state, None),
             Err(error) => (State::default(), Some(error)),
@@ -274,6 +275,9 @@ pub struct Launcher {
     diagnostic_real_files: Option<BTreeMap<PathBuf, RealStateSnapshot>>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
+    catalog_tx: Sender<Result<Vec<CatalogApp>, String>>,
+    catalog_rx: Receiver<Result<Vec<CatalogApp>, String>>,
+    catalog_inflight: Arc<AtomicBool>,
     desktop: Option<Desktop>,
     quit_requested: Arc<AtomicBool>,
     show_requested: Arc<AtomicBool>,
@@ -356,6 +360,8 @@ impl Launcher {
             error,
         } = initial;
         let (tx, rx) = mpsc::channel();
+        let (catalog_tx, catalog_rx) = mpsc::channel();
+        let catalog_inflight = Arc::new(AtomicBool::new(false));
         let mut a = Self {
             folder_text: state.settings.install_dir.to_string_lossy().into_owned(),
             state,
@@ -365,6 +371,9 @@ impl Launcher {
             diagnostic_real_files,
             tx,
             rx,
+            catalog_tx,
+            catalog_rx,
+            catalog_inflight,
             desktop: None,
             quit_requested,
             show_requested,
@@ -427,6 +436,13 @@ impl Launcher {
         }
         if a.capabilities.allows_package_mutation() {
             a.start_discovery();
+        }
+        if !a.options.offline && !a.options.diagnostic() {
+            spawn_catalog_fetch(
+                a.data.clone(),
+                a.catalog_tx.clone(),
+                a.catalog_inflight.clone(),
+            );
         }
         a.start_startup_work();
         Ok(a)
@@ -715,6 +731,13 @@ impl Launcher {
             );
             return;
         }
+        if !self.options.diagnostic() {
+            spawn_catalog_fetch(
+                self.data.clone(),
+                self.catalog_tx.clone(),
+                self.catalog_inflight.clone(),
+            );
+        }
         self.check_generation = self.check_generation.saturating_add(1);
         self.pending_auto_install = None;
         if self.check_inflight.is_none() {
@@ -776,15 +799,15 @@ impl Launcher {
         let ids: Vec<_> = model::catalog()
             .iter()
             .filter(|a| {
-                self.update_available(a.id)
-                    && !self.jobs.contains_key(a.id)
-                    && !self.state.pending_msi_removals.contains(a.id)
+                self.update_available(&a.id)
+                    && !self.jobs.contains_key(&a.id)
+                    && !self.state.pending_msi_removals.contains(&a.id)
             })
-            .map(|a| a.id)
+            .map(|a| a.id.clone())
             .collect();
         for id in ids {
-            if let Some(r) = self.state.releases.get(id).cloned() {
-                self.install(id, r);
+            if let Some(r) = self.state.releases.get(&id).cloned() {
+                self.install(&id, r);
             }
         }
     }
@@ -904,6 +927,27 @@ impl Launcher {
             self.open_history(id);
         }
     }
+    fn poll_catalog(&mut self, ctx: &Context) {
+        while let Ok(result) = self.catalog_rx.try_recv() {
+            ctx.request_repaint();
+            match result {
+                Ok(apps) => {
+                    log::info!(target: "catalog", "catalog_updated apps={}", apps.len());
+                    model::set_catalog(apps);
+                    if self.capabilities.allows_package_mutation() {
+                        if self.discovery_revision.is_some() {
+                            self.discovery_retry = true;
+                        } else {
+                            self.start_discovery();
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::warn!(target: "catalog", "catalog_refresh_failed error={error}");
+                }
+            }
+        }
+    }
     fn events(&mut self, ctx: &Context) {
         while let Ok(e) = self.rx.try_recv() {
             ctx.request_repaint();
@@ -1021,8 +1065,8 @@ impl Launcher {
                     }
                     let updates: Vec<_> = model::catalog()
                         .iter()
-                        .filter(|a| self.update_available(a.id))
-                        .map(|a| a.id.to_string())
+                        .filter(|a| self.update_available(&a.id))
+                        .map(|a| a.id.clone())
                         .collect();
                     for id in updates {
                         let marker = format!("{}:{}", id, self.state.releases[&id].tag);
@@ -1078,11 +1122,8 @@ impl Launcher {
                     self.state.installed.insert(id.clone(), installed);
                     self.bump_installed_revision();
                     self.dirty = true;
-                    let (message, warning) = installed_message(
-                        model::app(&id).map_or(id.as_str(), |a| a.name),
-                        &preserved,
-                        &recovery,
-                    );
+                    let name = model::app(&id).map_or_else(|| id.clone(), |a| a.name);
+                    let (message, warning) = installed_message(&name, &preserved, &recovery);
                     self.message(message, warning);
                 }
                 Event::Removed {
@@ -1632,7 +1673,7 @@ impl Launcher {
             }
             let updates = model::catalog()
                 .iter()
-                .filter(|a| self.update_available(a.id))
+                .filter(|a| self.update_available(&a.id))
                 .count();
             if updates > 0
                 && ui.available_width() > 710.0
@@ -1728,46 +1769,47 @@ impl Launcher {
             _ => "Name (A–Z)",
         })
     }
-    fn filtered(&self) -> Vec<&'static CatalogApp> {
+    fn filtered(&self) -> Vec<CatalogApp> {
         let q = self.search.to_lowercase();
         let mut apps: Vec<_> = model::catalog()
             .iter()
             .filter(|a| {
-                self.state.settings.hidden.contains(a.id) == self.hidden
+                self.state.settings.hidden.contains(&a.id) == self.hidden
                     && (!a.community || !self.state.settings.hide_community)
                     && (q.is_empty()
                         || format!("{} {} {} {}", a.id, a.name, a.technical_name, a.tagline)
                             .to_lowercase()
                             .contains(&q))
             })
+            .cloned()
             .collect();
         apps.sort_by(|a, b| {
             self.state
                 .installed
-                .contains_key(b.id)
-                .cmp(&self.state.installed.contains_key(a.id))
+                .contains_key(&b.id)
+                .cmp(&self.state.installed.contains_key(&a.id))
                 .then_with(|| {
                     match self.state.settings.sort.as_str() {
-                        "name-desc" => b.name.cmp(a.name),
+                        "name-desc" => b.name.cmp(&a.name),
                         "frequent" => self
                             .state
                             .settings
                             .launches
-                            .get(b.id)
+                            .get(&b.id)
                             .unwrap_or(&0)
-                            .cmp(self.state.settings.launches.get(a.id).unwrap_or(&0)),
+                            .cmp(self.state.settings.launches.get(&a.id).unwrap_or(&0)),
                         "released" => self
                             .state
                             .releases
-                            .get(b.id)
+                            .get(&b.id)
                             .map(|r| &r.published_at)
-                            .cmp(&self.state.releases.get(a.id).map(|r| &r.published_at)),
+                            .cmp(&self.state.releases.get(&a.id).map(|r| &r.published_at)),
                         "status" => self
-                            .update_available(b.id)
-                            .cmp(&self.update_available(a.id)),
-                        _ => a.name.cmp(b.name),
+                            .update_available(&b.id)
+                            .cmp(&self.update_available(&a.id)),
+                        _ => a.name.cmp(&b.name),
                     }
-                    .then(a.name.cmp(b.name))
+                    .then(a.name.cmp(&b.name))
                 })
         });
         apps
@@ -1824,7 +1866,7 @@ impl Launcher {
                             vec2(width, style::CARD_HEIGHT),
                         );
                         if ui.is_rect_visible(r) {
-                            ui.push_id(a.id, |ui| self.card(ui, a, r));
+                            ui.push_id(&a.id, |ui| self.card(ui, a, r));
                         }
                     }
                 }
@@ -1864,7 +1906,7 @@ impl Launcher {
         style::paint_surface(ui.painter(), r, p, hovered);
         ui.painter()
             .hline(r.x_range(), r.top() + 40.0, Stroke::new(1.0_f32, p.line));
-        let version = self.version_label(a.id);
+        let version = self.version_label(&a.id);
         style::paint_hud(
             ui,
             r.min + vec2(20.0, 14.0),
@@ -1888,7 +1930,7 @@ impl Launcher {
             style::focus_ring(ui, version_r);
         }
         if vr.on_hover_text(self.t("Release history")).clicked() {
-            self.open_history(a.id);
+            self.open_history(&a.id);
         }
         let github = Rect::from_min_size(r.right_top() - vec2(96.0, 0.0), vec2(88.0, 40.0));
         let response = ui
@@ -1945,10 +1987,10 @@ impl Launcher {
             style::focus_ring(ui, title_r);
         }
         if response.clicked() {
-            self.page = Some(a.id.into());
+            self.page = Some(a.id.clone());
         }
         let mut job = egui::text::LayoutJob::simple(
-            a.name.into(),
+            a.name.clone(),
             style::display(22.0),
             p.text,
             title_r.width(),
@@ -1960,7 +2002,7 @@ impl Launcher {
             p.text,
         );
         let mut job = egui::text::LayoutJob::simple(
-            a.tagline.into(),
+            a.tagline.clone(),
             FontId::proportional(14.0),
             p.muted,
             title_r.width(),
@@ -1976,11 +2018,15 @@ impl Launcher {
             pos2(inner.right(), r.bottom() - 78.0),
         );
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
-            ui.label(RichText::new(a.description).size(13.0).color(p.muted));
-            if let Some(error) = pending_msi_removal_error(&self.state, a.id) {
+            ui.label(
+                RichText::new(a.description.as_str())
+                    .size(13.0)
+                    .color(p.muted),
+            );
+            if let Some(error) = pending_msi_removal_error(&self.state, &a.id) {
                 ui.label(RichText::new(error).size(12.0).color(p.error));
             }
-            if let Some(release) = self.state.releases.get(a.id)
+            if let Some(release) = self.state.releases.get(&a.id)
                 && let Ok(date) = chrono::DateTime::parse_from_rfc3339(&release.published_at)
             {
                 ui.label(
@@ -1996,7 +2042,7 @@ impl Launcher {
             if a.community {
                 ui.label(style::hud(self.t("Community"), p.accent, false));
             }
-            if let Some(error) = self.errors.get(a.id) {
+            if let Some(error) = self.errors.get(&a.id) {
                 ui.add(
                     Label::new(
                         RichText::new("Release check unavailable")
@@ -2017,12 +2063,12 @@ impl Launcher {
                 .max_rect(actions)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                if self.jobs.contains_key(a.id) {
-                    self.progress(ui, a.id, actions.width());
+                if self.jobs.contains_key(&a.id) {
+                    self.progress(ui, &a.id, actions.width());
                 } else {
-                    let installed = self.state.installed.contains_key(a.id);
-                    let update = self.update_available(a.id);
-                    let pending = self.state.pending_msi_removals.contains(a.id);
+                    let installed = self.state.installed.contains_key(&a.id);
+                    let update = self.update_available(&a.id);
+                    let pending = self.state.pending_msi_removals.contains(&a.id);
                     let label = self
                         .t(if pending {
                             "Restart required"
@@ -2030,7 +2076,7 @@ impl Launcher {
                             "Update"
                         } else if installed {
                             "Open"
-                        } else if self.state.releases.contains_key(a.id) {
+                        } else if self.state.releases.contains_key(&a.id) {
                             "Install"
                         } else {
                             "Details"
@@ -2039,7 +2085,7 @@ impl Launcher {
                     if style::button(ui, &label, (actions.width() - 44.0).max(80.0), !installed)
                         .clicked()
                     {
-                        self.primary(a.id);
+                        self.primary(&a.id);
                     }
                     let menu = ui.add_sized([36.0, 34.0], Button::new("…"));
                     menu.widget_info(|| {
@@ -2067,21 +2113,21 @@ impl Launcher {
     fn app_menu(&mut self, ui: &mut Ui, a: &CatalogApp) {
         ui.set_min_width(200.0);
         if ui.button(self.t("Details")).clicked() {
-            self.page = Some(a.id.into());
+            self.page = Some(a.id.clone());
             ui.close_menu();
         }
         if ui.button(self.t("Release history")).clicked() {
-            self.open_history(a.id);
+            self.open_history(&a.id);
             ui.close_menu();
         }
-        if let Some(installed) = self.state.installed.get(a.id).cloned() {
+        if let Some(installed) = self.state.installed.get(&a.id).cloned() {
             ui.add_enabled(
-                !self.state.pending_msi_removals.contains(a.id),
+                !self.state.pending_msi_removals.contains(&a.id),
                 Button::new(self.t("Open")),
             )
             .clicked()
             .then(|| {
-                self.open_installed(a.id);
+                self.open_installed(&a.id);
                 ui.close_menu();
             });
             if ui.button("Open install folder").clicked() {
@@ -2089,25 +2135,25 @@ impl Launcher {
                 ui.close_menu();
             }
             ui.add_enabled(
-                !self.state.pending_msi_removals.contains(a.id) && !self.jobs.contains_key(a.id),
+                !self.state.pending_msi_removals.contains(&a.id) && !self.jobs.contains_key(&a.id),
                 Button::new(self.t("Remove")),
             )
             .clicked()
             .then(|| {
-                self.dialog = Some(Dialog::Remove(a.id.into()));
+                self.dialog = Some(Dialog::Remove(a.id.clone()));
                 ui.close_menu();
             });
             ui.separator();
         }
-        let hidden = self.state.settings.hidden.contains(a.id);
+        let hidden = self.state.settings.hidden.contains(&a.id);
         if ui
             .button(self.t(if hidden { "Unhide" } else { "Hide" }))
             .clicked()
         {
             if hidden {
-                self.state.settings.hidden.remove(a.id);
+                self.state.settings.hidden.remove(&a.id);
             } else {
-                self.state.settings.hidden.insert(a.id.into());
+                self.state.settings.hidden.insert(a.id.clone());
             }
             ui.close_menu();
         }
@@ -2156,7 +2202,7 @@ impl Launcher {
             }
         }
     }
-    fn table(&mut self, ui: &mut Ui, apps: &[&CatalogApp]) {
+    fn table(&mut self, ui: &mut Ui, apps: &[CatalogApp]) {
         let p = Palette::get(ui.ctx());
         let width = ui.available_width();
         let name_w = (width * 0.34).max(230.0);
@@ -2191,7 +2237,7 @@ impl Launcher {
             }
         }
         for a in apps {
-            ui.push_id(a.id, |ui| {
+            ui.push_id(&a.id, |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(width, 76.0), Sense::hover());
                 let hovered = ui.rect_contains_pointer(r);
                 ui.painter()
@@ -2215,14 +2261,14 @@ impl Launcher {
                 ui.painter().text(
                     r.min + vec2(74.0, 25.0),
                     Align2::LEFT_CENTER,
-                    a.name,
+                    &a.name,
                     style::display(18.0),
                     p.text,
                 );
                 ui.painter().text(
                     r.min + vec2(74.0, 49.0),
                     Align2::LEFT_CENTER,
-                    a.id,
+                    &a.id,
                     FontId::proportional(12.0),
                     p.muted,
                 );
@@ -2234,14 +2280,14 @@ impl Launcher {
                     )
                     .clicked()
                 {
-                    self.page = Some(a.id.into());
+                    self.page = Some(a.id.clone());
                 }
                 ui.painter().text(
                     r.min + vec2(name_w, 38.0),
                     Align2::LEFT_CENTER,
                     self.state
                         .installed
-                        .get(a.id)
+                        .get(&a.id)
                         .map(|i| i.version.as_str())
                         .filter(|v| !v.is_empty())
                         .unwrap_or("—"),
@@ -2253,15 +2299,15 @@ impl Launcher {
                     Align2::LEFT_CENTER,
                     self.state
                         .releases
-                        .get(a.id)
+                        .get(&a.id)
                         .map(|i| i.tag.as_str())
                         .unwrap_or("—"),
                     style::mono(12.0),
                     p.muted,
                 );
-                let installed = self.state.installed.contains_key(a.id);
-                let update = self.update_available(a.id);
-                let pending = self.state.pending_msi_removals.contains(a.id);
+                let installed = self.state.installed.contains_key(&a.id);
+                let update = self.update_available(&a.id);
+                let pending = self.state.pending_msi_removals.contains(&a.id);
                 let status = self.t(if pending {
                     "Restart required"
                 } else if update {
@@ -2293,7 +2339,7 @@ impl Launcher {
                         .max_rect(rect)
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
-                        if self.jobs.contains_key(a.id) {
+                        if self.jobs.contains_key(&a.id) {
                             ui.spinner();
                             ui.label("Working…");
                         } else {
@@ -2313,7 +2359,7 @@ impl Launcher {
                             )
                             .clicked()
                             {
-                                self.primary(a.id);
+                                self.primary(&a.id);
                             }
                             ui.menu_button("…", |ui| self.app_menu(ui, a));
                         }
@@ -2359,8 +2405,8 @@ impl Launcher {
                             style::app_icon(ui.painter(), r, a.color, idx);
                             ui.add_space(8.0);
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(a.name).font(style::display(32.0)));
-                                ui.label(RichText::new(a.tagline).color(p.muted));
+                                ui.label(RichText::new(a.name.as_str()).font(style::display(32.0)));
+                                ui.label(RichText::new(a.tagline.as_str()).color(p.muted));
                                 ui.label(style::hud(&self.version_label(id), p.accent, false));
                             });
                         });
@@ -2395,16 +2441,16 @@ impl Launcher {
                             if style::button(ui, "GitHub ↗", 130.0, false).clicked() {
                                 self.open_url(&format!("https://github.com/{}", a.repo));
                             }
-                            ui.menu_button("More…", |ui| self.app_menu(ui, a));
+                            ui.menu_button("More…", |ui| self.app_menu(ui, &a));
                         });
                         ui.add_space(24.0);
                         if ui.available_width() > 800.0 {
                             ui.columns(2, |cols| {
-                                self.detail_facts(&mut cols[0], a);
+                                self.detail_facts(&mut cols[0], &a);
                                 self.notes(&mut cols[1], id);
                             });
                         } else {
-                            self.detail_facts(ui, a);
+                            self.detail_facts(ui, &a);
                             self.notes(ui, id);
                         }
                     });
@@ -2413,7 +2459,7 @@ impl Launcher {
     fn detail_facts(&mut self, ui: &mut Ui, a: &CatalogApp) {
         let p = Palette::get(ui.ctx());
         style::section(ui, self.t("About"), |ui| {
-            ui.label(a.description);
+            ui.label(a.description.as_str());
             ui.add_space(12.0);
             ui.label(
                 RichText::new(format!(
@@ -2423,7 +2469,7 @@ impl Launcher {
                 .color(p.muted),
             );
         });
-        let installed = self.state.installed.get(a.id).cloned();
+        let installed = self.state.installed.get(&a.id).cloned();
         style::section(ui, self.t("Installed"), |ui| {
             if let Some(i) = installed {
                 ui.label(format!(
@@ -2436,7 +2482,7 @@ impl Launcher {
                     i.kind.to_uppercase()
                 ));
                 ui.add(Label::new(RichText::new(i.root.to_string_lossy()).size(12.0)).wrap());
-                if let Some(error) = pending_msi_removal_error(&self.state, a.id) {
+                if let Some(error) = pending_msi_removal_error(&self.state, &a.id) {
                     ui.label(RichText::new(error).color(p.error));
                 }
             } else {
@@ -2444,7 +2490,7 @@ impl Launcher {
             }
         });
         let title = self.t("Version track").to_string();
-        style::section(ui, &title, |ui| self.track(ui, a.id));
+        style::section(ui, &title, |ui| self.track(ui, &a.id));
     }
     fn notes(&self, ui: &mut Ui, id: &str) {
         style::section(ui, self.t("Release notes"), |ui| {
@@ -2534,7 +2580,7 @@ impl Launcher {
                 Dialog::Remove(id)=>{
                     Frame::new().inner_margin(Margin::same(24)).show(ui,|ui|{
                         ui.set_width(480.0_f32.min(ctx.screen_rect().width()-88.0));
-                        ui.label(RichText::new(format!("{} {}?",self.t("Remove"),model::app(&id).map_or(id.as_str(),|a|a.name))).font(style::display(22.0)));
+                        ui.label(RichText::new(format!("{} {}?",self.t("Remove"),model::app(&id).map_or_else(|| id.clone(),|a|a.name))).font(style::display(22.0)));
                         ui.add_space(16.0);ui.label("The application will be uninstalled. Documents stored outside its installation folder are kept.");ui.add_space(20.0);
                         let pending = pending_msi_removal_error(&self.state,&id);
                         let busy = self.jobs.contains_key(&id);
@@ -2968,7 +3014,7 @@ impl Launcher {
             ui.label(
                 RichText::new(format!(
                     "{} · {}",
-                    model::app(id).map_or(id, |a| a.name),
+                    model::app(id).map_or_else(|| id.to_owned(), |a| a.name),
                     self.t("Release history")
                 ))
                 .font(style::display(26.0)),
@@ -3239,6 +3285,25 @@ fn apply_discovered_installed(
     completed
 }
 
+fn spawn_catalog_fetch(
+    dir: PathBuf,
+    tx: Sender<Result<Vec<CatalogApp>, String>>,
+    inflight: Arc<AtomicBool>,
+) {
+    if inflight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let result = catalog::fetch().and_then(|(apps, bytes)| {
+            catalog::save_cache(&dir, &bytes)
+                .map(|()| apps)
+                .map_err(|error| format!("Could not cache catalog: {error}"))
+        });
+        inflight.store(false, Ordering::Release);
+        let _ = tx.send(result);
+    });
+}
+
 fn pending_msi_removal_error(state: &State, id: &str) -> Option<String> {
     state
         .pending_msi_removals
@@ -3282,6 +3347,7 @@ impl eframe::App for Launcher {
             self.quit(ctx);
         }
         self.events(ctx);
+        self.poll_catalog(ctx);
         let before = serde_json::to_vec(&self.state.settings).unwrap_or_default();
         if self.last_theme != self.state.settings.theme
             || self.system_theme_check.elapsed() > Duration::from_secs(2)
@@ -3563,6 +3629,7 @@ mod tests {
     fn m1_launcher_fixture(state: State, data: PathBuf) -> Launcher {
         let capabilities = Capabilities::ordinary(false);
         let (tx, rx) = mpsc::channel();
+        let (catalog_tx, catalog_rx) = mpsc::channel();
         Launcher {
             last_theme: state.settings.theme.clone(),
             folder_text: state.settings.install_dir.to_string_lossy().into_owned(),
@@ -3573,6 +3640,9 @@ mod tests {
             diagnostic_real_files: None,
             tx,
             rx,
+            catalog_tx,
+            catalog_rx,
+            catalog_inflight: Arc::new(AtomicBool::new(false)),
             desktop: None,
             quit_requested: Arc::new(AtomicBool::new(false)),
             show_requested: Arc::new(AtomicBool::new(false)),
