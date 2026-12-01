@@ -340,6 +340,16 @@ mod tests {
     }
 
     #[test]
+    fn the_repository_catalog_is_valid() {
+        let apps = parse(include_str!("../../catalog.json").as_bytes()).unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].id, "cutcraft");
+        assert_eq!(apps[0].repo, "nguyennhat2002/CutCraft");
+        assert_eq!(apps[0].technical_name, "CutCraft");
+        assert!(!apps[0].community);
+    }
+
+    #[test]
     fn catalog_url_is_pinned_to_the_launcher_repository() {
         let url = url();
         assert!(url.starts_with("https://raw.githubusercontent.com/"));

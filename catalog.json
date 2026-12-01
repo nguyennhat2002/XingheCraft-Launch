@@ -1,4 +1,15 @@
 {
   "schema": 1,
-  "apps": []
+  "apps": [
+    {
+      "id": "cutcraft",
+      "name": "CutCraft",
+      "technical_name": "CutCraft",
+      "repo": "nguyennhat2002/CutCraft",
+      "tagline": "Shape your story, frame by frame.",
+      "description": "A modern, independent Windows video editor built in Rust: integer-timeline editing, GPU-backed preview, and automatic project recovery.",
+      "color": "#00C1CD",
+      "community": false
+    }
+  ]
 }
